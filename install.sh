@@ -8,7 +8,7 @@ plain='\033[0m'
 
 xui_folder="${XUI_MAIN_FOLDER:=/usr/local/x-ui}"
 xui_service="${XUI_SERVICE:=/etc/systemd/system}"
-# LUCX-HOOK: LucX-UI fork source — replaces samur005/lucx-ui-samur005 for our builds.
+# LUCX-HOOK: LucX-UI fork source — replaces AlexeyLCP/lucx-ui for our builds.
 # GitHub is the default. --yandex / LUCX_SOURCE=yandex pulls the SourceCraft
 # (Yandex) release instead. Each host builds and tags on its own.
 LUCX_REPO="samur005/lucx-ui-samur005"
