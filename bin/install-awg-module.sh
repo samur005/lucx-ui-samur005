@@ -523,16 +523,20 @@ if ! command -v dkms >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! c
     exit 1
 fi
 
-# openresolv — awg-quick вызывает resolvconf при наличии DNS= в .conf.
-# Без него awg-quick up падает с "resolvconf: command not found".
-apt-get install -y -q openresolv 2>/dev/null || echo -e "${YELLOW}openresolv не установлен — awg-quick может падать на DNS=${NC}"
+# openresolv НЕ ставим. Наш рендерер не пишет DNS= в .conf (client_conf.go /
+# manager.go), значит awg-quick не зовёт resolvconf вообще. При этом на
+# Debian 12+ openresolv конфликтует с systemd-resolved: apt удаляет resolved
+# и libnss-resolve, /etc/resolv.conf остаётся висячей ссылкой на
+# /run/systemd/resolve/resolv.conf → системный DNS полностью падает
+# (воспроизведено тестером на чистом Debian 13). Не ре-анимировать эту
+# установку без отдельного разговора.
 
 # systemd-resolved — на Debian 13+ resolvconf symlink указывает на
 # systemd-resolved backend, но сам сервис может быть не enabled. Тогда
 # awg-quick up с DNS= падает с "Failed to set DNS configuration: Unit
 # dbus-org.freedesktop.resolve1.service not found" → интерфейс откатывается
 # → reconcile failed every 10s (поймано тестером VladufQa на awgo-3).
-# Enable сервис если он установлен; если нет — openresolv выше уже покрыл.
+# Enable сервис если он установлен; openresolv выше намеренно НЕ ставится.
 if systemctl list-unit-files 2>/dev/null | grep -q systemd-resolved; then
     systemctl enable --now systemd-resolved 2>/dev/null && \
         echo -e "${GREEN}systemd-resolved enabled (resolvconf backend)${NC}" || true
@@ -823,10 +827,40 @@ if ! command -v awg-quick &>/dev/null; then
     echo -e "${RED}Дособрать вручную: apt install build-essential curl && bash /usr/local/x-ui/bin/install-awg-module.sh${NC}"
 fi
 
+# Secure Boot state: mokutil is not an apt dependency of this script, so fall
+# back to the EFI variable (last byte = 1 when enabled). Empty/legacy boot = 0.
+awg_sb_enabled() {
+    if command -v mokutil &>/dev/null; then
+        mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled" && return 0
+        return 1
+    fi
+    local sb="/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d0-9db0-00c04fd41ecb"
+    [[ -f "$sb" ]] && [[ "$(tail -c 1 "$sb" 2>/dev/null | tr -d '\0')" == "1" ]] && return 0
+    return 1
+}
+
+awg_sb_error() {
+    echo -e "${RED}┌──────────────────────────────────────────────────────┐${NC}"
+    echo -e "${RED}│ Модуль amneziawg не загружен: SECURE BOOT включён.   │${NC}"
+    echo -e "${RED}│ Ядро отклонило неподписанный модуль                  │${NC}"
+    echo -e "${RED}│ (Key was rejected by service).                       │${NC}"
+    echo -e "${RED}│ Варианты: отключить Secure Boot в BIOS/UEFI хостера  │${NC}"
+    echo -e "${RED}│ или подписать модуль (sbsign + MOK enrollment).      │${NC}"
+    echo -e "${RED}└──────────────────────────────────────────────────────┘${NC}"
+}
+
+if awg_sb_enabled; then
+    echo -e "${YELLOW}=== Найден активный Secure Boot: неподписанный модуль может не загрузиться ===${NC}"
+fi
+
 # 5. Load module and enable autostart (only if the running kernel has the module)
 modprobe amneziawg 2>/dev/null || {
     if [[ -f "$AWG_REBOOT_FLAG" ]]; then
         echo -e "${YELLOW}Модуль собран для нового ядра — загрузится после reboot (в конце install/update).${NC}"
+    elif awg_sb_enabled; then
+        awg_sb_error
+        echo -e "${RED}ERROR: Secure Boot заблокировал загрузку модуля. AWG-инбаунды не поднимутся.${NC}"
+        exit 1
     else
         echo -e "${YELLOW}Не удалось загрузить модуль. Возможно, нужен ребут.${NC}"
         mkdir -p "$(dirname "$AWG_REBOOT_FLAG")"
@@ -861,7 +895,7 @@ else
 fi
 command -v awg &>/dev/null && echo -e "${GREEN}✓ awg установлен ($(awg version 2>&1 | head -1))${NC}"
 command -v awg-quick &>/dev/null && echo -e "${GREEN}✓ awg-quick установлен${NC}"
-command -v resolvconf &>/dev/null && echo -e "${GREEN}✓ resolvconf (openresolv) установлен${NC}"
+command -v resolvconf &>/dev/null && echo -e "${GREEN}✓ resolvconf backend (openresolv/systemd-resolved) установлен${NC}"
 # Fallback marker write: if the build block was skipped (module already loaded
 # from a prior install) the marker may still be absent on pre-lucx.51 systems.
 # Backfill it from modinfo so update.sh's version gate works next time.

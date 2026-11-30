@@ -12,9 +12,11 @@
 package scanguard
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -37,8 +39,11 @@ const (
 // names are safe there).
 const (
 	firewallOwner = "lucx-scanguard"
-	setName4      = "lucx-sg4"
-	setName6      = "lucx-sg6"
+	// keepOwner marks the tunnel-port ACCEPT rules that sit above the DROPs
+	// (see Apply) and are swept by Disable together with the drop rules.
+	keepOwner = "lucx-scanguard-keep"
+	setName4  = "lucx-sg4"
+	setName6  = "lucx-sg6"
 )
 
 // Config is the operator-owned state of the feature.
@@ -63,7 +68,8 @@ type ApplyResult struct {
 // ProbedStatus is the live OS-level state (no config involved). Backend
 // names the firewall plumbing the probes/apply use: "iptables" (binary
 // compat layer), "nft" (native nftables — needs neither ipset nor iptables)
-// or "" when neither exists.
+// or "" when neither exists. KeepOk reports whether every wanted tunnel-port
+// exemption is installed and ordered above the DROP rules.
 type ProbedStatus struct {
 	Backend        string `json:"backend,omitempty"`
 	IpsetAvailable bool   `json:"ipsetAvailable"`
@@ -71,6 +77,7 @@ type ProbedStatus struct {
 	RulesV6        bool   `json:"rulesV6"`
 	V4Entries      int    `json:"v4Entries"`
 	V6Entries      int    `json:"v6Entries"`
+	KeepOk         bool   `json:"keepOk"`
 }
 
 // ErrUnsupported is returned off Linux; apply is a no-op there.
@@ -102,7 +109,7 @@ func Validate(cfg Config) error {
 
 // httpFetch is a var so tests can feed canned list bodies.
 var httpFetch = func(url string) ([]byte, error) {
-	client := &http.Client{Timeout: fetchTimeout}
+	client := &http.Client{Timeout: fetchTimeout, Transport: &http.Transport{DialContext: publicOnlyDialContext}}
 	resp, err := client.Get(url)
 	if err != nil {
 		return nil, err
@@ -112,6 +119,58 @@ var httpFetch = func(url string) ([]byte, error) {
 		return nil, fmt.Errorf("source %s: HTTP %d", url, resp.StatusCode)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, fetchLimit))
+}
+
+// publicOnlyDialContext refuses to dial anything but a public routable address,
+// the same guard the tunnel-sidecar downloader applies: a blocklist source on
+// localhost, a private range or link-local can only be a misconfig — or a probe
+// of the panel's own ports. Checked at dial time, so redirects cannot slip past.
+func publicOnlyDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: fetchTimeout}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicUnicast(ip) {
+			return nil, fmt.Errorf("scanguard: refused non-public address %s", host)
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var last error
+	for _, a := range addrs {
+		if !isPublicUnicast(a.IP) {
+			last = fmt.Errorf("scanguard: %s resolved to a non-public address", host)
+			continue
+		}
+		c, derr := dialer.DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
+		if derr == nil {
+			return c, nil
+		}
+		last = derr
+	}
+	if last == nil {
+		last = fmt.Errorf("scanguard: no public address for %s", host)
+	}
+	return nil, last
+}
+
+func isPublicUnicast(ip net.IP) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	// Carrier-grade NAT (100.64.0.0/10) is not covered by IsPrivate but is
+	// just as much "someone else's network" from the panel's point of view.
+	if v4 := ip.To4(); v4 != nil && v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return false
+	}
+	return true
 }
 
 // Collect fetches every source, parses CIDRs and subtracts the whitelist.
@@ -165,8 +224,11 @@ func Collect(cfg Config) (v4, v6 []netip.Prefix, skipped int, err error) {
 }
 
 // Apply runs Collect, atomically swaps the ipset sets and ensures the INPUT
-// rules match cfg.Enabled.
-func Apply(cfg Config) (ApplyResult, error) {
+// rules match cfg.Enabled. keepPorts are the local listening ports (panel-
+// owned tunnel sidecars) exempted from the drop — they land ABOVE the drop
+// rules as owner-tagged ACCEPTs so a blocklist that covers a tunnel's own
+// upstream relay subnets cannot cut the panel's sidecars (lucx.358).
+func Apply(cfg Config, keepPorts []int) (ApplyResult, error) {
 	var res ApplyResult
 	v4, v6, skipped, err := Collect(cfg)
 	if err != nil {
@@ -176,23 +238,25 @@ func Apply(cfg Config) (ApplyResult, error) {
 	res.V4 = len(v4)
 	res.V6 = len(v6)
 
-	if err := applyToFirewall(v4, v6); err != nil {
+	if err := applyToFirewall(v4, v6, keepPorts); err != nil {
 		return res, err
 	}
-	if err := ensureRules(); err != nil {
+	if err := ensureRules(keepPorts); err != nil {
 		return res, err
 	}
 	return res, nil
 }
 
-// Disable removes the owner-marked rules and destroys the ipset sets.
+// Disable removes the owner-marked rules (drops AND tunnel-port accepts)
+// and destroys the ipset sets.
 func Disable() error {
 	return removeFirewall()
 }
 
-// Status probes the live OS state without touching the firewall.
-func Status() ProbedStatus {
-	return probeStatus()
+// Status probes the live OS state without touching the firewall. want is
+// the list of ports the keep rules must currently cover.
+func Status(want []int) ProbedStatus {
+	return probeStatus(want)
 }
 
 // parsePrefixList parses one list body. A single bogus line fails the whole
