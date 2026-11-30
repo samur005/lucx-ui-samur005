@@ -2,7 +2,9 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	xuilogger "github.com/mhsanaei/3x-ui/v3/internal/logger"
 	"github.com/mhsanaei/3x-ui/v3/internal/lucx/tunnel"
+	"github.com/mhsanaei/3x-ui/v3/internal/testpg"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
@@ -26,7 +29,16 @@ func TestMain(m *testing.M) {
 	// injectPanelEgress logs when it skips injection; the package logger must
 	// exist before any test exercises a skipped path.
 	xuilogger.InitLogger(logging.ERROR)
-	os.Exit(m.Run())
+	// Against PostgreSQL every package shares one database; give this one its
+	// own schema so a parallel package and a previous run cannot reach it.
+	cleanup, err := testpg.IsolatePackage("internal_web_service")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 func TestEnsureAPIServices(t *testing.T) {
@@ -800,6 +812,29 @@ func TestInjectAmneziawgnetSocks_CreatesRelayTaggedWithInboundsOwnTag(t *testing
 	}
 }
 
+// Without routeOnly the sniffed SNI replaces the dial target, so Telegram's
+// FakeTLS to 194.221.250.50 (SNI www.google.com) lands on real Google.
+func TestInjectAmneziawgnetSocks_SniffingRouteOnly(t *testing.T) {
+	cfg := egressTestConfig()
+	injectAmneziawgnetSocks(cfg, []*model.Inbound{amneziawgInbound(7, "awg-7", []model.Client{
+		{Email: "a@x", Enable: true, PublicKey: "pub-a", AllowedIPs: []string{"10.8.1.2/32"}},
+	})})
+	var sniffing struct {
+		Enabled      bool     `json:"enabled"`
+		DestOverride []string `json:"destOverride"`
+		RouteOnly    bool     `json:"routeOnly"`
+	}
+	if err := json.Unmarshal(cfg.InboundConfigs[1].Sniffing, &sniffing); err != nil {
+		t.Fatalf("relay inbound must carry a sniffing block, got %q: %v", cfg.InboundConfigs[1].Sniffing, err)
+	}
+	if !sniffing.Enabled || !sniffing.RouteOnly {
+		t.Fatalf("sniffing must be enabled with routeOnly, got %+v", sniffing)
+	}
+	if want := []string{"http", "tls", "quic", "fakedns"}; !slices.Equal(sniffing.DestOverride, want) {
+		t.Fatalf("destOverride = %v, want %v", sniffing.DestOverride, want)
+	}
+}
+
 func TestInjectAmneziawgnetSocks_MultipleInboundsEachGetOwnRelay(t *testing.T) {
 	cfg := egressTestConfig()
 	inbound1 := amneziawgInbound(1, "awg-1", []model.Client{
@@ -945,6 +980,7 @@ type v6EgressRouting struct {
 	Rules []struct {
 		InboundTag  []string `json:"inboundTag"`
 		User        []string `json:"user"`
+		IP          []string `json:"ip"`
 		OutboundTag string   `json:"outboundTag"`
 		Type        string   `json:"type"`
 	} `json:"rules"`
@@ -1002,6 +1038,10 @@ func TestInjectAmneziawgV6Egress_CreatesOutboundAndRuleForV6Peer(t *testing.T) {
 	if rule.Type != "field" || len(rule.User) != 1 || rule.User[0] != "a@x" ||
 		len(rule.InboundTag) != 1 || rule.InboundTag[0] != "awg-7" {
 		t.Fatalf("rule must match this peer's email and inbound tag, got %+v", rule)
+	}
+	// A v6 sendThrough cannot dial an IPv4 target, so only v6 destinations may take this outbound.
+	if !slices.Equal(rule.IP, []string{"::/0"}) {
+		t.Fatalf("rule must be limited to IPv6 destinations, got ip %v", rule.IP)
 	}
 }
 
@@ -1289,25 +1329,73 @@ func TestInjectAnytlsEgress(t *testing.T) {
 			Settings: `{"routeThroughXray":true,"routeXrayPort":39160,"outboundTag":"` + target + `"}`,
 		}
 		injectAnytlsEgress(cfg, ib)
-		if len(cfg.InboundConfigs) != 2 {
-			t.Fatalf("bridge not injected (target=%q)", target)
+		// api + hidden socks + hidden udp dokodeme pair (lucx.378)
+		if len(cfg.InboundConfigs) != 4 {
+			t.Fatalf("bridge not injected (target=%q): %d inbounds", target, len(cfg.InboundConfigs))
 		}
 		got := cfg.InboundConfigs[1]
 		if got.Protocol != "socks" || got.Port != 39160 {
 			t.Fatalf("target=%q got proto=%s port=%d", target, got.Protocol, got.Port)
 		}
+		if strings.Contains(string(got.Settings), `"password"`) || strings.Contains(string(got.Settings), "password") {
+			// lucx.303: the tproxy bridge dials the hidden socks without
+			// credentials; an auth-required socks here rejects that handshake
+			// and every routed client stalls.
+			t.Fatalf("anytls hidden socks must be noauth, got %s", got.Settings)
+		}
+		// lucx.378: the UDP half is a hidden dokodeme pair (routeXrayPort+1,
+		// 127.0.0.1 + ::1) fed by the uid TPROXY rules.
+		udp := cfg.InboundConfigs[2]
+		udp6 := cfg.InboundConfigs[3]
+		for _, d := range []struct {
+			ib     xray.InboundConfig
+			tag    string
+			listen string
+		}{{udp, "in-anytls-21-udp", `"127.0.0.1"`}, {udp6, "in-anytls-21-udp6", `"::1"`}} {
+			if d.ib.Protocol != "dokodemo-door" || d.ib.Port != tunnel.TproxySocksRedirectPort() {
+				t.Fatalf("udp bridge got proto=%s port=%d", d.ib.Protocol, d.ib.Port)
+			}
+			if d.ib.Tag != d.tag || string(d.ib.Listen) != d.listen {
+				t.Fatalf("udp bridge tag/listen = %q / %s, want %s / %s", d.ib.Tag, d.ib.Listen, d.tag, d.listen)
+			}
+			if !strings.Contains(string(d.ib.Settings), `"followRedirect":true`) || !strings.Contains(string(d.ib.Settings), `"network":"udp"`) {
+				t.Fatalf("udp bridge settings must be followRedirect udp, got %s", d.ib.Settings)
+			}
+			if !strings.Contains(string(d.ib.StreamSettings), `"tproxy":"tproxy"`) {
+				t.Fatalf("udp bridge must be a tproxy listener, got %s", d.ib.StreamSettings)
+			}
+		}
 		var routing egressRouting
 		if err := json.Unmarshal(cfg.RouterConfig, &routing); err != nil {
 			t.Fatal(err)
 		}
-		matched := len(routing.Rules) > 0 && len(routing.Rules[0].InboundTag) == 1 && routing.Rules[0].InboundTag[0] == "in-anytls-21"
 		if target == "warp" {
-			if !matched || routing.Rules[0].OutboundTag != "warp" {
-				t.Fatalf("expected warp rule, got %+v", routing)
+			if len(routing.Rules) < 2 {
+				t.Fatalf("expected udp+socks warp rules, got %+v", routing)
+			}
+			// injectUdpTproxyEgress prepends after the socks rule: [udp-pair, socks]
+			udpRule, socksRule := routing.Rules[0], routing.Rules[1]
+			if len(udpRule.InboundTag) != 2 || udpRule.InboundTag[0] != "in-anytls-21-udp" || udpRule.InboundTag[1] != "in-anytls-21-udp6" || udpRule.OutboundTag != "warp" {
+				t.Fatalf("expected udp pair rule to warp, got %+v", udpRule)
+			}
+			if len(socksRule.InboundTag) != 1 || socksRule.InboundTag[0] != "in-anytls-21" || socksRule.OutboundTag != "warp" {
+				t.Fatalf("expected socks rule to warp, got %+v", socksRule)
 			}
 		} else if string(cfg.RouterConfig) != before {
 			t.Fatal("no target must not change routing")
 		}
+	}
+}
+
+func TestInjectUdpTproxyEgress_PortTaken(t *testing.T) {
+	cfg := egressTestConfig()
+	cfg.InboundConfigs = append(cfg.InboundConfigs, xray.InboundConfig{
+		Tag: "awg-tp", Port: tunnel.TproxySocksRedirectPort(), Protocol: "dokodemo-door", Listen: json_util.RawMessage(`"127.0.0.1"`),
+	})
+	before := len(cfg.InboundConfigs)
+	injectUdpTproxyEgress(cfg, "in-anytls-21", "")
+	if len(cfg.InboundConfigs) != before {
+		t.Fatal("taken dokodeme port must skip the udp bridge (kill-switch keeps it blocked, not leaking)")
 	}
 }
 
@@ -1348,11 +1436,14 @@ func TestInjectTproxyEgress_SocksNoSniffing(t *testing.T) {
 
 func TestInjectSocksEgress_SniffingRouteOnly(t *testing.T) {
 	cfg := egressTestConfig()
-	injectSocksEgress(cfg, "in-mieru-9", 39111, "", "mieru egress", false)
+	injectSocksEgress(cfg, "in-mieru-9", 39111, "", "mieru egress", false, true)
 	if len(cfg.InboundConfigs) < 2 {
 		t.Fatal("expected SOCKS bridge")
 	}
 	got := cfg.InboundConfigs[len(cfg.InboundConfigs)-1]
+	if !strings.Contains(string(got.Settings), `"udp":true`) {
+		t.Fatalf("mieru bridge must accept SOCKS5 UDP ASSOCIATE, got %s", got.Settings)
+	}
 	var sniffing struct {
 		Enabled      bool     `json:"enabled"`
 		DestOverride []string `json:"destOverride"`
@@ -1371,6 +1462,60 @@ func TestInjectSocksEgress_SniffingRouteOnly(t *testing.T) {
 	for i, w := range want {
 		if sniffing.DestOverride[i] != w {
 			t.Fatalf("destOverride = %v, want %v", sniffing.DestOverride, want)
+		}
+	}
+}
+
+func TestInjectSocksEgress_UDPOnlyWhereTransportCarriesIt(t *testing.T) {
+	cases := []struct {
+		proto   model.Protocol
+		tag     string
+		udp     bool
+		prefix  string
+		port    int
+		wantUDP bool
+	}{
+		{proto: model.Mieru, tag: "in-mieru-9", prefix: "mieru egress", port: 39111, wantUDP: true},
+		{proto: model.TrustTunnel, tag: "in-443-tcp", prefix: "trusttunnel egress", port: 39112, wantUDP: true},
+		{proto: model.Anytls, tag: "in-8443-tcp", prefix: "anytls egress", port: 39113, wantUDP: false},
+		{proto: model.Olcrtc, tag: "in-olcrtc-9", prefix: "olcrtc egress", port: 39114, wantUDP: false},
+		{proto: model.Tproxy, tag: "in-tproxy-18", prefix: "tproxy egress", port: 39115, wantUDP: false},
+	}
+	for _, tc := range cases {
+		cfg := egressTestConfig()
+		ib := &model.Inbound{
+			Id: 9, Tag: tc.tag, Protocol: tc.proto, Enable: true,
+			Settings: fmt.Sprintf(`{"routeThroughXray":true,"routeXrayPort":%d}`, tc.port),
+		}
+		switch tc.proto {
+		case model.Mieru:
+			injectMieruEgress(cfg, ib)
+		case model.TrustTunnel:
+			injectTrustTunnelEgress(cfg, ib)
+		case model.Anytls:
+			injectAnytlsEgress(cfg, ib)
+		case model.Olcrtc:
+			injectOlcrtcEgress(cfg, ib)
+		case model.Tproxy:
+			injectTproxyEgress(cfg, ib)
+		}
+		if len(cfg.InboundConfigs) < 2 {
+			t.Fatalf("%s: expected SOCKS bridge", tc.proto)
+		}
+		// anytls (lucx.378) appends udp dokodemes after the socks bridge:
+		// scope the check to the last socks inbound.
+		got := cfg.InboundConfigs[len(cfg.InboundConfigs)-1]
+		for _, ib := range cfg.InboundConfigs {
+			if ib.Protocol == "socks" {
+				got = ib
+			}
+		}
+		udpLine := `"udp":false`
+		if tc.wantUDP {
+			udpLine = `"udp":true`
+		}
+		if !strings.Contains(string(got.Settings), udpLine) {
+			t.Fatalf("%s bridge settings must carry %s, got %s", tc.proto, udpLine, got.Settings)
 		}
 	}
 }
@@ -1420,3 +1565,67 @@ func TestAwgTunGateway_NoWrap(t *testing.T) {
 }
 
 // END LUCX-HOOK
+// The per-peer rule precedes the template's geoip:private routing rule, so the
+// outbound itself must block private-range egress, as "direct" does.
+func TestInjectAmneziawgV6Egress_OutboundBlocksPrivateEgress(t *testing.T) {
+	cfg := egressTestConfig()
+	inbound := amneziawgV6Inbound(1, "awg-1", "eth0", []model.Client{
+		{Email: "a@x", Enable: true, PublicKey: "pub-a", AllowedIPs: []string{"fd86:ea04:1115::2/128"}},
+	})
+	injectAmneziawgSocksThenV6(cfg, []*model.Inbound{inbound})
+
+	var outbounds []struct {
+		Tag      string `json:"tag"`
+		Settings struct {
+			FinalRules []any `json:"finalRules"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(cfg.OutboundConfigs, &outbounds); err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"action":"block","ip":["geoip:private"]},{"action":"allow"}]`
+	for _, o := range outbounds {
+		if o.Tag != amneziawgV6EgressTag(1, "a@x") {
+			continue
+		}
+		got, _ := json.Marshal(o.Settings.FinalRules)
+		if string(got) != want {
+			t.Fatalf("per-peer outbound finalRules = %s, want %s", got, want)
+		}
+		return
+	}
+	t.Fatalf("no outbound tagged %q in %s", amneziawgV6EgressTag(1, "a@x"), cfg.OutboundConfigs)
+}
+
+func TestMergeSubscriptionOutboundsDeduplicatesDuplicateTags(t *testing.T) {
+	cfg := &xray.Config{
+		OutboundConfigs: json_util.RawMessage(`[{"tag":"direct","protocol":"freedom"}]`),
+	}
+	prepend := []any{
+		map[string]any{"tag": "gh-canada-1", "protocol": "vmess"},
+	}
+	appendList := []any{
+		map[string]any{"tag": "gh-canada-1", "protocol": "vmess"},
+		map[string]any{"tag": "direct", "protocol": "vmess"},
+	}
+	mergeSubscriptionOutbounds(cfg, prepend, appendList)
+
+	var outbounds []map[string]any
+	if err := json.Unmarshal(cfg.OutboundConfigs, &outbounds); err != nil {
+		t.Fatal(err)
+	}
+	tags := make([]string, 0, len(outbounds))
+	seen := make(map[string]bool)
+	for _, o := range outbounds {
+		tag, _ := o["tag"].(string)
+		if seen[tag] {
+			t.Fatalf("found duplicate outbound tag %q in merged config: %v", tag, outbounds)
+		}
+		seen[tag] = true
+		tags = append(tags, tag)
+	}
+	// template tag "direct" must be preserved as "direct"
+	if tags[1] != "direct" {
+		t.Fatalf("template tag altered: %v", tags)
+	}
+}

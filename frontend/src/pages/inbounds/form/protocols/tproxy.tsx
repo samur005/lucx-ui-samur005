@@ -21,9 +21,11 @@ const SITE_PROMPT =
 
 export default function TproxyFields() {
   const { t } = useTranslation();
+  const [messageApi, messageContextHolder] = message.useMessage();
   const inboundId = useAwgInboundId();
   const siteSource = useWatch({ name: 'settings.siteSource' }) as string | undefined;
   const routeThroughXray = useWatch({ name: 'settings.routeThroughXray' }) as boolean | undefined;
+  const backend = useWatch({ name: 'settings.backend' }) as string | undefined;
   const { data: outboundTags } = useOutboundTags();
   const [busy, setBusy] = useState(false);
   const siteQuery = useQuery({
@@ -38,12 +40,12 @@ export default function TproxyFields() {
 
   const copyPrompt = async () => {
     await navigator.clipboard.writeText(SITE_PROMPT);
-    void message.success(t('pages.inbounds.form.tproxySitePromptCopied'));
+    void messageApi.success(t('pages.inbounds.form.tproxySitePromptCopied'));
   };
 
   const uploadZip = (file: File) => {
     if (!inboundId) {
-      void message.warning(t('pages.inbounds.form.tproxySaveFirst'));
+      void messageApi.warning(t('pages.inbounds.form.tproxySaveFirst'));
       return false;
     }
     setBusy(true);
@@ -51,7 +53,7 @@ export default function TproxyFields() {
       try {
         await tunnelsApi.tproxyUploadSite(inboundId, file);
         await siteQuery.refetch();
-        void message.success(t('pages.tunnels.tproxy.toasts.siteUploaded'));
+        void messageApi.success(t('pages.tunnels.tproxy.toasts.siteUploaded'));
       } finally {
         setBusy(false);
       }
@@ -61,12 +63,21 @@ export default function TproxyFields() {
 
   return (
     <>
+      {messageContextHolder}
       <Alert
         type="info"
         showIcon
         style={{ marginBottom: 12 }}
         message={t('pages.inbounds.form.tproxyNote')}
       />
+      {(backend ?? 'legacy') === 'legacy' && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message={t('pages.inbounds.form.tproxyDcTip')}
+        />
+      )}
       <FormField
         name={['settings', 'hostname']}
         label={t('pages.inbounds.form.tproxyHostname')}
@@ -74,6 +85,18 @@ export default function TproxyFields() {
         required
       >
         <Input placeholder="proxy.example.com" />
+      </FormField>
+      <FormField
+        name={['settings', 'backend']}
+        label={t('pages.inbounds.form.tproxyBackend')}
+        tooltip={t('pages.inbounds.form.tproxyBackendHint')}
+      >
+        <Radio.Group>
+          <Radio.Button value="legacy">{t('pages.inbounds.form.tproxyBackendLegacy')}</Radio.Button>
+          <Radio.Button value="mtproto-zig">
+            {t('pages.inbounds.form.tproxyBackendZig')}
+          </Radio.Button>
+        </Radio.Group>
       </FormField>
       <FormField
         name={['settings', 'behindCover']}
@@ -105,7 +128,7 @@ export default function TproxyFields() {
       {siteSource === 'zip' && (
         <FormItemLike>
           <Upload beforeUpload={uploadZip} maxCount={1} accept=".zip" disabled={busy}>
-            <Button icon={<UploadOutlined />} loading={busy}>
+            <Button icon={<UploadOutlined aria-hidden />} loading={busy}>
               {t('pages.inbounds.form.tproxySiteZip')}
             </Button>
           </Upload>

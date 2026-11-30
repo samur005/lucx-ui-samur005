@@ -6,7 +6,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/amneziawgkern"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/wirecodec"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/middleware"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/session"
@@ -83,22 +86,28 @@ func awgSaveNote(c *gin.Context, msg string, inbound *model.Inbound) string {
 // node-sync push, so the node stores the row instead of re-judging it.
 func (a *InboundController) inboundServiceFor(c *gin.Context) *service.InboundService {
 	svc := a.inboundService
-	scope, _ := c.Get("api_token_scope")
-	svc.FromNodeSync = scope == model.ApiScopeNodeSync
+	scopeValue, _ := c.Get("api_token_scope")
+	scope, _ := scopeValue.(string)
+	// A master enrolled with an admin token (the -getApiToken default) has no
+	// node-sync scope, so it marks every request it sends instead.
+	svc.FromNodeSync = model.IsNodeSyncApiScope(scope) || c.GetHeader(wirecodec.MasterPushHeader) != ""
 	return &svc
 }
 
 // initRouter initializes the routes for inbound-related operations.
 func (a *InboundController) initRouter(g *gin.RouterGroup) {
 	g.GET("/list", a.getInbounds)
+	g.GET("/trafficSnapshot", a.getTrafficSnapshot)
 	g.GET("/list/slim", a.getInboundsSlim)
 	g.GET("/options", a.getInboundOptions)
 	g.GET("/allLinks", a.getAllInboundLinks)
 	// LUCX-HOOK: Naive — per-inbound share links (HMAC creds are backend-only).
 	g.GET("/:id/links", a.getInboundLinks)
+	g.POST("/:id/appleRelayDDM", a.exportAppleRelayDDM)
 	// END LUCX-HOOK
 	g.GET("/get/:id", a.getInbound)
 	g.GET("/:id/fallbacks", a.getFallbacks)
+	g.GET("/amneziawgKernelReadiness", a.getAmneziaWGKernelReadiness)
 
 	g.POST("/add", a.addInbound)
 	g.POST("/del/:id", a.delInbound)
@@ -114,6 +123,7 @@ func (a *InboundController) initRouter(g *gin.RouterGroup) {
 	g.POST("/pushClientTraffics", a.pushClientTraffics)
 	// LUCX-HOOK: AWG — obfuscation generation endpoint (params + CPS I1-I5).
 	g.POST("/awg/generateObfuscation", a.awgGenerateObfuscation)
+	g.POST("/wireguard/importPreview", a.kernelWireguardImport)
 	// LUCX-HOOK: AWG — host scan endpoint (QUIC capture → I1-I5).
 	g.POST("/awg/captureHost", a.awgCaptureHost)
 	// LUCX-HOOK: AWG — runtime diagnostics (interface/NAT/TUN probe chain).
@@ -128,7 +138,43 @@ func (a *InboundController) initRouter(g *gin.RouterGroup) {
 	g.GET("/:id/gatewayPreview", a.gatewayPreview)
 	g.POST("/:id/gatewayApply", a.gatewayApply)
 	g.POST("/:id/gatewayRevert", a.gatewayRevert)
+	// LUCX-HOOK: wgobfs — per-inbound engine status/logs (kernel-WG wgo + wgosocks).
+	g.GET("/:id/wgoStatus", a.wgoStatus)
+	g.GET("/:id/wgoLogs", a.wgoLogs)
 	// END LUCX-HOOK
+}
+
+func (a *InboundController) exportAppleRelayDDM(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		jsonMsg(c, "invalid inbound id", err)
+		return
+	}
+	inbound, err := a.inboundService.GetInboundDetail(id)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.inbounds.toasts.obtain"), err)
+		return
+	}
+	var req service.AppleRelayExportRequest
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			jsonMsg(c, "invalid Apple Network Relay export request", err)
+			return
+		}
+	}
+	doc, err := service.BuildAppleRelayDDM(inbound, resolveHost(c), req)
+	if err != nil {
+		jsonMsg(c, "Apple Network Relay export failed", err)
+		return
+	}
+	body, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		jsonMsg(c, "Apple Network Relay export failed", err)
+		return
+	}
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	c.Header("Content-Disposition", `attachment; filename="lucx-apple-network-relay.json"`)
+	c.Data(200, "application/json; charset=utf-8", body)
 }
 
 // getInbounds retrieves the list of inbounds for the logged-in user.
@@ -195,6 +241,12 @@ func (a *InboundController) getInboundOptions(c *gin.Context) {
 		return
 	}
 	jsonObj(c, options, nil)
+}
+
+// getAmneziaWGKernelReadiness reports whether this host can run an AmneziaWG
+// inbound on the kernel module, so the form can disable the toggle and say why.
+func (a *InboundController) getAmneziaWGKernelReadiness(c *gin.Context) {
+	jsonObj(c, amneziawgkern.HostReadiness(), nil)
 }
 
 // getInbound retrieves a specific inbound by its ID.
@@ -384,11 +436,12 @@ func (a *InboundController) resetInboundTraffic(c *gin.Context) {
 		return
 	}
 
-	err = a.inboundService.ResetInboundTraffic(id)
+	needRestart, err := a.inboundService.ResetInboundTraffic(id)
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
 		return
-	} else {
+	}
+	if needRestart {
 		a.xrayService.SetToNeedRestart()
 	}
 	jsonMsg(c, I18nWeb(c, "pages.inbounds.toasts.resetInboundTrafficSuccess"), nil)
@@ -430,28 +483,37 @@ func (a *InboundController) delAllInboundClients(c *gin.Context) {
 
 // resetAllTraffics resets all traffic counters across all inbounds.
 func (a *InboundController) resetAllTraffics(c *gin.Context) {
-	err := a.inboundService.ResetAllTraffics()
+	needRestart, err := a.inboundService.ResetAllTraffics()
 	if err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
 		return
-	} else {
+	}
+	if needRestart {
 		a.xrayService.SetToNeedRestart()
 	}
 	jsonMsg(c, I18nWeb(c, "pages.inbounds.toasts.resetAllTrafficSuccess"), nil)
 }
 
+// maxPushedClientTraffics bounds one push: each entry decodes into a whole traffic row.
+const maxPushedClientTraffics = 1 << 18
+
 // pushClientTraffics receives a master panel's aggregated per-client usage
 // (see InboundService.AcceptGlobalTraffic for the storage semantics).
 func (a *InboundController) pushClientTraffics(c *gin.Context) {
 	var req struct {
-		MasterGuid string                `json:"masterGuid"`
-		Traffics   []*xray.ClientTraffic `json:"traffics"`
+		MasterGuid string          `json:"masterGuid"`
+		Traffics   json.RawMessage `json:"traffics"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
 		return
 	}
-	if err := a.inboundService.AcceptGlobalTraffic(req.MasterGuid, req.Traffics); err != nil {
+	traffics, err := json_util.DecodeCappedList[*xray.ClientTraffic](req.Traffics, maxPushedClientTraffics)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
+		return
+	}
+	if err := a.inboundService.AcceptGlobalTraffic(req.MasterGuid, traffics); err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
 		return
 	}
@@ -499,14 +561,8 @@ func (a *InboundController) importInbound(c *gin.Context) {
 	notifyClientsChanged()
 }
 
-// resolveHost mirrors what sub.SubService.ResolveRequest does for the host
-// field: prefers X-Forwarded-Host (first entry of any list, port stripped),
-// then the host portion of c.Request.Host. Keeping it in the controller layer
-// means the service interface stays HTTP-agnostic — service methods receive a
-// plain host string instead of a *gin.Context.
-// X-Real-IP is deliberately not consulted: behind nginx it carries the
-// *viewer's* address, so it turned every generated link/QR for an inbound
-// without an address of its own into the admin's own IP.
+// resolveHost mirrors SubService.ResolveRequest's host: trusted X-Forwarded-Host,
+// else the dialed request Host. X-Real-IP names the visitor, not the panel (#6589).
 func resolveHost(c *gin.Context) string {
 	if isTrustedForwardedRequest(c) {
 		if h := strings.TrimSpace(c.GetHeader("X-Forwarded-Host")); h != "" {
@@ -562,4 +618,19 @@ func (a *InboundController) setFallbacks(c *gin.Context) {
 	}
 	a.xrayService.SetToNeedRestart()
 	jsonMsg(c, I18nWeb(c, "pages.inbounds.toasts.inboundUpdateSuccess"), nil)
+}
+
+func (a *InboundController) getTrafficSnapshot(c *gin.Context) {
+	user := session.GetLoginUser(c)
+	snapshot, err := a.inboundService.GetNodeTrafficSnapshot(c.Request.Context(), user.Id, c.Query("revision"))
+	if err != nil {
+		jsonObj(c, nil, err)
+		return
+	}
+	snapshot.OnlineTree = a.inboundService.GetOnlineClientsByGuid()
+	if len(snapshot.OnlineTree) == 0 {
+		snapshot.OnlineEmails = a.inboundService.GetOnlineClients()
+	}
+	snapshot.ActiveInboundTree = a.inboundService.GetActiveInboundsByGuid()
+	jsonObj(c, snapshot, nil)
 }

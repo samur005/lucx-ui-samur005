@@ -7,19 +7,19 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
-	"github.com/mhsanaei/3x-ui/v3/internal/util/link"
+	outlink "github.com/mhsanaei/3x-ui/v3/internal/util/link"
 
 	"gorm.io/gorm"
 )
 
 // ExternalLinkInput is one row from the client form's Links tab.
 type ExternalLinkInput struct {
-	Kind       string `json:"kind"`
-	Value      string `json:"value"`
-	Remark     string `json:"remark"`
-	Enable     *bool  `json:"enable"`
-	ExpiryTime int64  `json:"expiryTime"`
-	NamePrefix string `json:"namePrefix"`
+	Kind       string `json:"kind,omitempty" example:"link"`
+	Value      string `json:"value" example:"vless://uuid@example.com:443"`
+	Remark     string `json:"remark,omitempty" example:"Backup"`
+	Enable     *bool  `json:"enable,omitempty" example:"true"`
+	ExpiryTime int64  `json:"expiryTime,omitempty" example:"0"`
+	NamePrefix string `json:"namePrefix,omitempty"`
 }
 
 func (s *ClientService) GetExternalLinksForRecord(id int) ([]model.ClientExternalLink, error) {
@@ -52,7 +52,12 @@ func normalizeExternalLinks(inputs []ExternalLinkInput) ([]model.ClientExternalL
 			}
 		case model.ExternalLinkKindLink, "":
 			kind = model.ExternalLinkKindLink
-			if _, err := link.ParseLink(value); err != nil {
+			// LUCX-HOOK (upstream 3.12 hardening): links are validated the way
+			// the core handlers parse them, so one bad value can no longer
+			// wreck the config; supersedes the old any-scheme rule (#145). All
+			// LucX sidecar schemes (openflux, snolc via opaqueShareLink, …)
+			// stay in util/link ParseLink and keep working.
+			if _, err := outlink.ParseLink(value); err != nil {
 				return nil, common.NewError("unsupported or invalid share link: " + value)
 			}
 		default:

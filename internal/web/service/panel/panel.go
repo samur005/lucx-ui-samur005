@@ -19,6 +19,7 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/config"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/version"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/global"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 )
@@ -55,8 +56,9 @@ type PanelReleaseNotes struct {
 }
 
 const (
-	panelUpdaterURL      = "https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/update.sh"
+	panelUpdaterURL      = "https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/update.sh"
 	maxPanelUpdaterBytes = 2 << 20
+	maxPanelReleaseBytes = 2 << 20
 	// devReleaseTag is the fixed-tag rolling pre-release the CI force-moves to the
 	// newest main commit; the dev update channel installs from it.
 	devReleaseTag = "dev-latest"
@@ -202,7 +204,7 @@ func fetchCompareNotes(currentTag, latestTag string) string {
 	if cur == "" || lat == "" || cur == lat {
 		return ""
 	}
-	url := fmt.Sprintf("https://api.github.com/repos/AlexeyLCP/lucx-ui/compare/%s...%s", cur, lat)
+	url := fmt.Sprintf("https://api.github.com/repos/samur005/lucx-ui-samur005/compare/%s...%s", cur, lat)
 	client := (&service.SettingService{}).NewProxiedHTTPClient(10 * time.Second)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
 	if err != nil {
@@ -321,7 +323,7 @@ func filterReleasePage(releases []githubRelease, current string, perPage int) (i
 }
 
 func fetchPanelReleasesPage(page, perPage int) ([]githubRelease, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/AlexeyLCP/lucx-ui/releases?per_page=%d&page=%d", perPage, page)
+	url := fmt.Sprintf("https://api.github.com/repos/samur005/lucx-ui-samur005/releases?per_page=%d&page=%d", perPage, page)
 	client := (&service.SettingService{}).NewProxiedHTTPClient(10 * time.Second)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
 	if err != nil {
@@ -413,6 +415,9 @@ func (s *PanelService) startUpdate(useDev bool) (int64, error) {
 	updateScript := fmt.Sprintf("set -e; trap 'rm -f %s' EXIT; %s %s", shellQuote(scriptPath), shellQuote(bash), shellQuote(scriptPath))
 	runIDEnv := "XUI_UPDATE_RUN_ID=" + strconv.FormatInt(runID, 10)
 	statusFileEnv := "XUI_UPDATE_STATUS_FILE=" + statusFile
+	// update.sh sends its curl downloads through the panel egress bridge. With socks5h the
+	// proxy resolves GitHub's hostnames, since this server's own DNS may be filtered.
+	egressEnv := "XUI_UPDATE_PROXY=" + strings.Replace((&service.SettingService{}).PanelEgressProxyURL(), "socks5://", "socks5h://", 1)
 	proxyEnv := updateProxyEnvVars()
 
 	if systemdRun, err := exec.LookPath("systemd-run"); err == nil {
@@ -424,6 +429,7 @@ func (s *PanelService) startUpdate(useDev bool) (int64, error) {
 			"--setenv", "XUI_UPDATE_TAG=" + updateTag,
 			"--setenv", runIDEnv,
 			"--setenv", statusFileEnv,
+			"--setenv", egressEnv,
 		}
 		for _, kv := range proxyEnv {
 			args = append(args, "--setenv", kv)
@@ -454,6 +460,7 @@ func (s *PanelService) startUpdate(useDev bool) (int64, error) {
 		"XUI_UPDATE_TAG="+updateTag,
 		runIDEnv,
 		statusFileEnv,
+		egressEnv,
 	)
 	setDetachedProcess(cmd)
 	if err := cmd.Start(); err != nil {
@@ -585,9 +592,9 @@ func downloadPanelUpdater() (string, error) {
 // fetchPanelRelease fetches a release from GitHub. An empty tag resolves the
 // latest stable release; a non-empty tag (e.g. dev-latest) resolves that tag.
 func fetchPanelRelease(tag string) (*service.Release, error) {
-	url := "https://api.github.com/repos/AlexeyLCP/lucx-ui/releases/latest"
+	url := "https://api.github.com/repos/samur005/lucx-ui-samur005/releases/latest"
 	if tag != "" {
-		url = "https://api.github.com/repos/AlexeyLCP/lucx-ui/releases/tags/" + tag
+		url = "https://api.github.com/repos/samur005/lucx-ui-samur005/releases/tags/" + tag
 	}
 	client := (&service.SettingService{}).NewProxiedHTTPClient(10 * time.Second)
 	req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
@@ -604,7 +611,7 @@ func fetchPanelRelease(tag string) (*service.Release, error) {
 	}
 
 	var release service.Release
-	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxPanelReleaseBytes)).Decode(&release); err != nil {
 		return nil, err
 	}
 	return &release, nil
@@ -677,9 +684,9 @@ func resolveUpdateFolders() (string, string) {
 }
 
 func isNewerVersion(latest string, current string) bool {
-	cmp, ok := compareVersionStrings(latest, current)
+	cmp, ok := version.Compare(latest, current)
 	if !ok {
-		return normalizeVersionTag(latest) != normalizeVersionTag(current)
+		return version.Normalize(latest) != version.Normalize(current)
 	}
 	if cmp > 0 {
 		return true
@@ -692,47 +699,6 @@ func isNewerVersion(latest string, current string) bool {
 		return lucxMinor(latest) > lucxMinor(current)
 	}
 	return false
-}
-
-func compareVersionStrings(a string, b string) (int, bool) {
-	aParts, okA := parseVersionParts(a)
-	bParts, okB := parseVersionParts(b)
-	if !okA || !okB {
-		return 0, false
-	}
-	for i := range len(aParts) {
-		if aParts[i] > bParts[i] {
-			return 1, true
-		}
-		if aParts[i] < bParts[i] {
-			return -1, true
-		}
-	}
-	return 0, true
-}
-
-func parseVersionParts(version string) ([3]int, bool) {
-	var result [3]int
-	// LUCX-HOOK: strip the LucX fork suffix (e.g. "-lucx.8") for the 3-part
-	// base comparison. The lucx-minor (the ".8" after the dash) is compared
-	// separately in isNewerVersion so a newer fork release (lucx.9 vs lucx.8)
-	// is detected even when the upstream base is identical (3.5.0).
-	v := normalizeVersionTag(version)
-	if i := strings.Index(v, "-"); i >= 0 {
-		v = v[:i]
-	}
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return result, false
-	}
-	for i, part := range parts {
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return result, false
-		}
-		result[i] = n
-	}
-	return result, true
 }
 
 // lucxMinor extracts the numeric minor after the "-lucx." suffix (e.g.

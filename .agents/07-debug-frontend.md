@@ -4,6 +4,12 @@ Extracted from AGENTS.md. This file is project law.
 
 ---
 
+### Pattern 19: INCY imports VLESS from mixed SUB but AWG silently missing — FIXED (lucx.304)
+- **Symptom (lucx.300):** plain-text Base64 SUB holds 2× `vless://`, 2× `amneziawg://` (LucX query format), 2× `vpn://`, 1× `incy://routing`. INCY (iOS, AmneziaWG 3.1) imports VLESS; both AWG vanish. Panel's direct AWG config imports fine.
+- **Cause:** same scheme `amneziawg://`, different payload. LucX: `amneziawg://<privkey>@<host>:<port>?<params>#<name>`. INCY docs (docs.incy.cc/subscription-format): `amneziawg://<base64url of the whole stamped .conf>#<URL-encoded name>`; the neighboring `vpn://` does not import either. Client incompatibility — the LucX format stays valid for other clients.
+- **Fix:** request-scoped `SubService.incyAwgExport` set in the plain-SUB handler on the `ForRequest` copy via `IsIncyClient`; `genAwgLink` render in that mode emits per Host one `amneziawg://` + `base64.RawURLEncoding(BuildAwgClientConf + stampAwgShare)` + `#name`, without the legacy query line and without `vpn://`. All conf fields ride inside the base64 (nothing reconstructed from query params).
+- **Lesson:** for format-specific clients key off the UA per request on a `ForRequest` copy — never flip a flag on the shared `SubService` (parallel INCY/other-client fetches). When the client wants full configs, encode the full config, not a query-param subset.
+
 ### Pattern 18: Client Info has no AWG .conf download, only QR — FIXED (lucx.240)
 - **Symptom (Art, 16.09.2026):** Amnezia .conf used to be in Client Info; after v3.8 only QR has download.
 - **Cause:** merge rebuilt ClientInfoModal from origin and dropped the kernel AWG LUCX-HOOK ConfigBlock. Userspace `amneziawg` block stayed; LucX `awg` did not.
@@ -85,3 +91,11 @@ Extracted from AGENTS.md. This file is project law.
 - **Cause:** the button sat inside `awgConfigs.map` but copied `linksBuilt.amneziaVpn` (`/awg/{subId}?format=vpn`). That endpoint returns every attached inbound. `.conf` already used `cfg.text` per inbound.
 - **Fix:** `GetAwg` / `awgBody` / public `/awg/` take `inboundId`. The button appends it. Omit the param → all profiles, as before.
 - **Seen on:** Kirill, 2026-08-22.
+
+### Pattern 12: TrustTunnel save silently drops siteUpstream / authFailureStatus - FIXED (lucx.368)
+
+- **Report (/// fragile, 17.11.2026):** entered 405 + cover-site host:port on TrustTunnel, saved; the endpoint kept answering stock 407 with no reverse_proxy (port probed as a proxy, IP burned). Re-saving with the same values repeated it. Tunnel itself worked.
+- **Cause:** the form save pipeline passes the RHF values through Zod and posts `parsed.data` (`InboundFormModal.tsx` saveValues -> `formValuesToWirePayload`), while `TrustTunnelInboundSettingsSchema` (schemas/protocols/inbound/trusttunnel.ts) did not declare `siteUpstream` / `authFailureStatus` - Zod strips undeclared keys on every parse. The same strip ran on editor load (`inbound-from-db.ts` fillProtocolSettingsDefaults), so a previously stored value would also vanish from the form. Backend `trustTunnelInboundSettings` was fine all along; lucx.342 wired the form fields and renderer but missed the TS schema.
+- **Fix:** declare both keys in the schema (`siteUpstream` default '', `authFailureStatus` union 0|403|404|405|407 default 0) + the two keys in `createDefaultTrustTunnelInboundSettings`; vitest round-trip asserts in `src/test/protocols.test.ts`.
+- **Healing:** update, re-enter 405 + site, Save - reconcile restarts the endpoint with `auth_failure_status_code` + `[reverse_proxy]` (vpn.toml fingerprint changes with both).
+- **Lesson:** a form field is real only if the protocol settings schema knows it - every save/load passes through Zod and silently drops the rest. When adding fields to a sidecar form, add them to the schema + defaults in the same commit (frontend protocol checklist: form.tsx, schema, defaults, backend struct, i18n keys).

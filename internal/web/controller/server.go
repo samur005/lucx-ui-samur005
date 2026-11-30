@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/netsafe"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/entity"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/global"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
@@ -45,6 +47,7 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
 	g.GET("/status", a.status)
 	g.GET("/cpuHistory/:bucket", a.getCpuHistoryBucket)
 	g.GET("/history/:metric/:bucket", a.getMetricHistoryBucket)
+	g.GET("/overviewHistory/:bucket", a.getOverviewHistoryBucket)
 	g.GET("/xrayMetricsState", a.getXrayMetricsState)
 	g.GET("/xrayMetricsHistory/:metric/:bucket", a.getXrayMetricsHistoryBucket)
 	g.GET("/xrayObservatory", a.getXrayObservatory)
@@ -70,6 +73,7 @@ func (a *ServerController) initRouter(g *gin.RouterGroup) {
 	// LUCX-HOOK: BBR congestion-control tuning (Settings → Cores).
 	g.GET("/bbrStatus", a.getBbrStatus)
 	// END LUCX-HOOK
+	g.GET("/networkInterfaces", a.getNetworkInterfaces)
 
 	g.POST("/stopXrayService", a.stopXrayService)
 	g.POST("/restartXrayService", a.restartXrayService)
@@ -122,7 +126,7 @@ func (a *ServerController) startTask() {
 }
 
 // status returns the current server status information.
-func (a *ServerController) status(c *gin.Context) { jsonObj(c, a.serverService.LastStatus(), nil) }
+func (a *ServerController) status(c *gin.Context) { jsonObj(c, a.serverService.CurrentStatus(), nil) }
 
 func (a *ServerController) getFail2banStatus(c *gin.Context) {
 	jsonObj(c, a.serverService.GetFail2banStatus(), nil)
@@ -144,6 +148,11 @@ func (a *ServerController) disableBbr(c *gin.Context) {
 }
 
 // END LUCX-HOOK
+
+func (a *ServerController) getNetworkInterfaces(c *gin.Context) {
+	interfaces, err := a.serverService.GetNetworkInterfaces()
+	jsonObj(c, interfaces, err)
+}
 
 func parseHistoryBucket(c *gin.Context) (int, bool) {
 	bucket, err := strconv.Atoi(c.Param("bucket"))
@@ -179,6 +188,14 @@ func (a *ServerController) getMetricHistoryBucket(c *gin.Context) {
 		return
 	}
 	jsonObj(c, a.serverService.AggregateSystemMetric(metric, bucket, 60), nil)
+}
+
+func (a *ServerController) getOverviewHistoryBucket(c *gin.Context) {
+	bucket, ok := parseHistoryBucket(c)
+	if !ok {
+		return
+	}
+	jsonObj(c, a.serverService.AggregateOverviewHistory(bucket, 60), nil)
 }
 
 func (a *ServerController) getXrayMetricsState(c *gin.Context) {
@@ -332,19 +349,30 @@ func (a *ServerController) stopXrayService(c *gin.Context) {
 
 // restartXrayService restarts the Xray service.
 func (a *ServerController) restartXrayService(c *gin.Context) {
-	err := a.serverService.RestartXrayService()
-	if err != nil {
-		jsonMsg(c, I18nWeb(c, "pages.xray.restartError"), err)
-		websocket.BroadcastXrayState("error", err.Error())
-		return
-	}
-	jsonMsg(c, I18nWeb(c, "pages.xray.restartSuccess"), err)
-	websocket.BroadcastXrayState("running", "")
-	websocket.BroadcastNotification(
-		I18nWeb(c, "pages.xray.restartSuccess"),
-		"Xray service has been restarted successfully",
-		"success",
-	)
+	successMsg := I18nWeb(c, "pages.xray.restartSuccess")
+	errorMsg := I18nWeb(c, "pages.xray.restartError")
+	// Respond before the restart runs: a synchronous restart holds the TCP
+	// connection past the masking caddy chain (grace_period 1s) where it dies
+	// as "Failed to fetch" mid-flight, and the dashboard never refreshes
+	// (issue #214). Real result lands via the Xray-state websocket below.
+	jsonMsg(c, successMsg, nil)
+	go func() {
+		if err := a.serverService.RestartXrayService(); err != nil {
+			websocket.BroadcastXrayState("error", err.Error())
+			websocket.BroadcastNotification(
+				errorMsg,
+				"Xray restart failed: "+err.Error(),
+				"warning",
+			)
+			return
+		}
+		websocket.BroadcastXrayState("running", "")
+		websocket.BroadcastNotification(
+			successMsg,
+			"Xray service has been restarted successfully",
+			"success",
+		)
+	}()
 }
 
 // LUCX-HOOK: restartAwg stops and re-ups managed AWG interfaces.
@@ -533,7 +561,12 @@ func (a *ServerController) getCertHash(c *gin.Context) {
 // getRemoteCertHash runs `xray tls ping` against the given server and returns
 // its live certificate SHA-256 hash(es) for pinning.
 func (a *ServerController) getRemoteCertHash(c *gin.Context) {
-	hashes, err := a.serverService.GetRemoteCertHash(c.PostForm("server"))
+	allowPrivate := c.PostForm("allowPrivate") == "true"
+	hashes, err := a.serverService.GetRemoteCertHash(c.PostForm("server"), allowPrivate)
+	if errors.Is(err, netsafe.ErrPrivateAddressBlocked) {
+		jsonMsgObj(c, "get remote cert hash", gin.H{"privateTarget": true}, err)
+		return
+	}
 	if err != nil {
 		jsonMsg(c, "get remote cert hash", err)
 		return

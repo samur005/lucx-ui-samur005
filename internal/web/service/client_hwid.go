@@ -9,8 +9,10 @@ import (
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
+	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type HwidRequest struct {
@@ -19,10 +21,15 @@ type HwidRequest struct {
 	DeviceOS    string
 	OsVersion   string
 	DeviceModel string
+	// LUCX-HOOK: client IP of the subscription request (lucx.342)
+	// IP is the address the subscription request came from.
+	IP string
+	// END LUCX-HOOK
 }
 
 type HwidGateResult struct {
 	Allowed           bool
+	Blocked           bool
 	Active            bool
 	NotSupported      bool
 	MaxDevicesReached bool
@@ -46,8 +53,13 @@ const (
 	hwidFingerprintLength = 12
 )
 
+var errClientHwidWriteNotSerialized = errors.New("client HWID write requires the serialized transaction")
+
+var errHwidUnblockNoFreeSlot = errors.New("device limit reached: remove a device or raise the limit before unblocking this one")
+
 type ClientHwidInfo struct {
 	Id          int    `json:"id"`
+	Blocked     bool   `json:"blocked"`
 	FirstSeen   int64  `json:"firstSeen"`
 	LastSeen    int64  `json:"lastSeen"`
 	UserAgent   string `json:"userAgent"`
@@ -55,6 +67,12 @@ type ClientHwidInfo struct {
 	OsVersion   string `json:"osVersion"`
 	DeviceModel string `json:"deviceModel"`
 	Fingerprint string `json:"fingerprint"`
+	// LUCX-HOOK: last subscription IP + local geo label (lucx.342)
+	// LastIP is where the device last fetched its subscription, labelled from
+	// the local provider database (no external lookup).
+	LastIP string `json:"lastIp,omitempty"`
+	IPProvider
+	// END LUCX-HOOK
 }
 
 func hashHwid(raw string) string {
@@ -85,16 +103,29 @@ func normalizeHwidRequest(req HwidRequest) HwidRequest {
 		DeviceOS:    trimHwidMeta(req.DeviceOS),
 		OsVersion:   trimHwidMeta(req.OsVersion),
 		DeviceModel: trimHwidMeta(req.DeviceModel),
+		IP:          normalizeIP(req.IP), // LUCX-HOOK: keep the request IP (lucx.342)
 	}
 }
 
+// The subscription body is built for disabled clients too, so an expired,
+// depleted or suspended client must keep holding the limit of its subId.
 func effectiveHwidLimitForSubID(tx *gorm.DB, subID string) (int, error) {
 	var limit int
 	err := tx.Model(&model.ClientRecord{}).
-		Where("sub_id = ? AND enable = ?", subID, true).
+		Where("sub_id = ?", subID).
 		Select("COALESCE(MAX(limit_hwid), 0)").
 		Scan(&limit).Error
 	return limit, err
+}
+
+// subIDHasEnabledClient separates "no device limit" from "no such subscription":
+// effectiveHwidLimitForSubID yields 0 for both.
+func subIDHasEnabledClient(tx *gorm.DB, subID string) (bool, error) {
+	var enabled int64
+	err := tx.Model(&model.ClientRecord{}).
+		Where("sub_id = ? AND enable = ?", subID, true).
+		Count(&enabled).Error
+	return enabled > 0, err
 }
 
 func (s *ClientService) EnforceHwidForSubID(subID string, req HwidRequest) (HwidGateResult, error) {
@@ -110,12 +141,39 @@ func (s *ClientService) EnforceHwidForSubID(subID string, req HwidRequest) (Hwid
 	if err != nil {
 		return res, err
 	}
+	req = normalizeHwidRequest(req)
+	// LUCX-HOOK: "Never log IPs" drops the address (lucx.342)
+	if req.IP != "" && subNeverLogsIPs(subID) {
+		req.IP = "" // "Never log IPs"
+	}
+	// END LUCX-HOOK
+	// Bans are independent of the registration limit, including limit == 0.
+	if len(req.Hwid) >= minHwidLength {
+		var blocked int64
+		if err := db.Model(&model.ClientHwid{}).
+			Where("sub_id = ? AND hwid_hash = ? AND blocked = ?", subID, hashHwid(req.Hwid), true).
+			Count(&blocked).Error; err != nil {
+			return res, err
+		}
+		if blocked > 0 {
+			return HwidGateResult{Active: true, Blocked: true, Limit: limit}, nil
+		}
+	}
 	if limit <= 0 {
-		res.Allowed = true
-		return res, nil
+		if len(req.Hwid) < minHwidLength {
+			return HwidGateResult{Allowed: true}, nil
+		}
+		// The gate runs before the sub lookup; a subId no client owns gets no row.
+		known, err := subIDHasEnabledClient(db, subID)
+		if err != nil {
+			return res, err
+		}
+		// A limit set since the read above sends the request through the gate below.
+		if !known || trackUnlimitedHwid(db, subID, req) {
+			return HwidGateResult{Allowed: true}, nil
+		}
 	}
 
-	req = normalizeHwidRequest(req)
 	res.Active = true
 	res.Limit = limit
 	if len(req.Hwid) < minHwidLength {
@@ -139,13 +197,18 @@ func (s *ClientService) EnforceHwidForSubID(subID string, req HwidRequest) (Hwid
 		var existing model.ClientHwid
 		err = tx.Where("sub_id = ? AND hwid_hash = ?", subID, hwidHash).First(&existing).Error
 		if err == nil {
+			if existing.Blocked {
+				res.Blocked = true
+				return nil
+			}
 			if err := tx.Model(&model.ClientHwid{}).Where("id = ?", existing.Id).Updates(map[string]any{
 				"last_seen": now, "user_agent": req.UserAgent, "device_os": req.DeviceOS, "os_version": req.OsVersion, "device_model": req.DeviceModel,
+				"last_ip": req.IP, // LUCX-HOOK (lucx.342)
 			}).Error; err != nil {
 				return err
 			}
 			var count int64
-			if err := tx.Model(&model.ClientHwid{}).Where("sub_id = ?", subID).Count(&count).Error; err != nil {
+			if err := tx.Model(&model.ClientHwid{}).Where("sub_id = ? AND blocked = ?", subID, false).Count(&count).Error; err != nil {
 				return err
 			}
 			res.Allowed = true
@@ -157,7 +220,7 @@ func (s *ClientService) EnforceHwidForSubID(subID string, req HwidRequest) (Hwid
 			return err
 		}
 		var count int64
-		if err := tx.Model(&model.ClientHwid{}).Where("sub_id = ?", subID).Count(&count).Error; err != nil {
+		if err := tx.Model(&model.ClientHwid{}).Where("sub_id = ? AND blocked = ?", subID, false).Count(&count).Error; err != nil {
 			return err
 		}
 		res.Registered = int(count)
@@ -166,7 +229,8 @@ func (s *ClientService) EnforceHwidForSubID(subID string, req HwidRequest) (Hwid
 			res.LimitReached = true
 			return nil
 		}
-		if err := tx.Create(&model.ClientHwid{SubID: subID, HwidHash: hwidHash, FirstSeen: now, LastSeen: now, UserAgent: req.UserAgent, DeviceOS: req.DeviceOS, OsVersion: req.OsVersion, DeviceModel: req.DeviceModel}).Error; err != nil {
+		// LUCX-HOOK: store the request IP of a new device (lucx.342)
+		if err := tx.Create(&model.ClientHwid{SubID: subID, HwidHash: hwidHash, FirstSeen: now, LastSeen: now, UserAgent: req.UserAgent, DeviceOS: req.DeviceOS, OsVersion: req.OsVersion, DeviceModel: req.DeviceModel, LastIP: req.IP}).Error; err != nil {
 			return err
 		}
 		res.Allowed = true
@@ -177,8 +241,36 @@ func (s *ClientService) EnforceHwidForSubID(subID string, req HwidRequest) (Hwid
 	return res, err
 }
 
+// trackUnlimitedHwid lists devices of a sub with no HWID limit in the panel. It is
+// best-effort: a failed write must not deny a subscription nothing restricts.
+// False means the sub has a limit by now and no row was written.
+func trackUnlimitedHwid(db *gorm.DB, subID string, req HwidRequest) bool {
+	limited := false
+	now := time.Now().UnixMilli()
+	err := db.Transaction(func(tx *gorm.DB) error {
+		// A row landing behind setClientLimitHwidByEmailTx's trim would stay registered
+		// above the limit, so the caller's read does not count here.
+		limit, err := effectiveHwidLimitForSubID(tx, subID)
+		if err != nil {
+			return err
+		}
+		if limited = limit > 0; limited {
+			return nil
+		}
+		return tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "sub_id"}, {Name: "hwid_hash"}},
+			// LUCX-HOOK: keep the request IP on the unlimited-tracking path (lucx.342)
+			DoUpdates: clause.AssignmentColumns([]string{"last_seen", "user_agent", "device_os", "os_version", "device_model", "last_ip"}),
+		}).Create(&model.ClientHwid{SubID: subID, HwidHash: hashHwid(req.Hwid), FirstSeen: now, LastSeen: now, UserAgent: req.UserAgent, DeviceOS: req.DeviceOS, OsVersion: req.OsVersion, DeviceModel: req.DeviceModel, LastIP: req.IP}).Error
+	})
+	if err != nil {
+		logger.Warning("track HWID for unlimited subscription failed:", err)
+	}
+	return !limited
+}
+
 // HwidSlotStatusForSubID is SELECT-only: it must never write client_hwids or
-// last_seen. Enabled-clients scope mirrors the gate, so limit == limit enforced.
+// last_seen. It shares the gate's limit query, so limit == limit enforced.
 func (s *ClientService) HwidSlotStatusForSubID(subID string) (status HwidSlotStatus, found bool, err error) {
 	subID = strings.TrimSpace(subID)
 	if subID == "" {
@@ -186,14 +278,9 @@ func (s *ClientService) HwidSlotStatusForSubID(subID string) (status HwidSlotSta
 	}
 
 	db := database.GetDB()
-	var enabled int64
-	if err := db.Model(&model.ClientRecord{}).
-		Where("sub_id = ? AND enable = ?", subID, true).
-		Count(&enabled).Error; err != nil {
+	known, err := subIDHasEnabledClient(db, subID)
+	if err != nil || !known {
 		return status, false, err
-	}
-	if enabled == 0 {
-		return status, false, nil
 	}
 
 	limit, err := effectiveHwidLimitForSubID(db, subID)
@@ -205,7 +292,7 @@ func (s *ClientService) HwidSlotStatusForSubID(subID string) (status HwidSlotSta
 	}
 
 	var registered int64
-	if err := db.Model(&model.ClientHwid{}).Where("sub_id = ?", subID).Count(&registered).Error; err != nil {
+	if err := db.Model(&model.ClientHwid{}).Where("sub_id = ? AND blocked = ?", subID, false).Count(&registered).Error; err != nil {
 		return status, false, err
 	}
 	status.Active = true
@@ -237,6 +324,7 @@ func (s *ClientService) ListClientHwids(email string) ([]ClientHwidInfo, error) 
 	for _, r := range rows {
 		out = append(out, ClientHwidInfo{
 			Id:          r.Id,
+			Blocked:     r.Blocked,
 			FirstSeen:   r.FirstSeen,
 			LastSeen:    r.LastSeen,
 			UserAgent:   r.UserAgent,
@@ -245,6 +333,7 @@ func (s *ClientService) ListClientHwids(email string) ([]ClientHwidInfo, error) 
 			DeviceModel: r.DeviceModel,
 			Fingerprint: shortHwidFingerprint(r.HwidHash),
 		})
+		out[len(out)-1].LastIP, out[len(out)-1].IPProvider = LabelClientIP(r.LastIP) // LUCX-HOOK (lucx.342)
 	}
 	return out, nil
 }
@@ -258,7 +347,8 @@ func (s *ClientService) ClearClientHwids(email string) error {
 	if subID == "" {
 		return nil
 	}
-	return database.GetDB().Where("sub_id = ?", subID).Delete(&model.ClientHwid{}).Error
+	// Clearing the registration log must not silently revoke device bans.
+	return database.GetDB().Where("sub_id = ? AND blocked = ?", subID, false).Delete(&model.ClientHwid{}).Error
 }
 
 // DeleteClientHwid removes one device, scoped to the client's sub_id: ids
@@ -272,19 +362,80 @@ func (s *ClientService) DeleteClientHwid(email string, id int) error {
 	if subID == "" {
 		return errors.New("client has no subscription id")
 	}
-	res := database.GetDB().Where("sub_id = ? AND id = ?", subID, id).Delete(&model.ClientHwid{})
+	res := database.GetDB().Where("sub_id = ? AND id = ? AND blocked = ?", subID, id, false).Delete(&model.ClientHwid{})
 	if res.Error != nil {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
-		return errors.New("device not found")
+		return errors.New("device not found or blocked; unblock it before removing")
 	}
 	return nil
 }
 
-func (s *ClientService) setClientLimitHwidByEmail(tx *gorm.DB, email string, limit int) error {
-	if tx == nil {
-		tx = database.GetDB()
+// SetClientHwidBlocked keeps the registration as a persistent ban scoped to
+// this subscription. Banned devices do not consume registration slots.
+func (s *ClientService) SetClientHwidBlocked(email string, id int, blocked bool) error {
+	return runSerializedTx(func(tx *gorm.DB) error {
+		var rec model.ClientRecord
+		if err := tx.Where("email = ?", email).First(&rec).Error; err != nil {
+			return err
+		}
+		subID := strings.TrimSpace(rec.SubID)
+		if subID == "" {
+			return errors.New("client has no subscription id")
+		}
+		if !blocked {
+			if err := requireFreeHwidSlotToUnblock(tx, subID, id); err != nil {
+				return err
+			}
+		}
+		res := tx.Model(&model.ClientHwid{}).
+			Where("sub_id = ? AND id = ?", subID, id).
+			Update("blocked", blocked)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errors.New("device not found")
+		}
+		return nil
+	})
+}
+
+// A banned device holds no slot, so lifting its ban needs one: registered devices
+// must never exceed the limit, and nothing trims after an unblock.
+func requireFreeHwidSlotToUnblock(tx *gorm.DB, subID string, id int) error {
+	limit, err := effectiveHwidLimitForSubID(tx, subID)
+	if err != nil || limit <= 0 {
+		return err
+	}
+	var banned int64
+	if err := tx.Model(&model.ClientHwid{}).Where("sub_id = ? AND id = ? AND blocked = ?", subID, id, true).Count(&banned).Error; err != nil {
+		return err
+	}
+	if banned == 0 {
+		return nil
+	}
+	var registered int64
+	if err := tx.Model(&model.ClientHwid{}).Where("sub_id = ? AND blocked = ?", subID, false).Count(&registered).Error; err != nil {
+		return err
+	}
+	if registered >= int64(limit) {
+		return errHwidUnblockNoFreeSlot
+	}
+	return nil
+}
+
+// Serialize the limit write and trim with SyncInbound and client deletion.
+func (s *ClientService) setClientLimitHwidByEmail(email string, limit int) error {
+	return runSerializedTx(func(tx *gorm.DB) error {
+		return s.setClientLimitHwidByEmailTx(tx, email, limit)
+	})
+}
+
+func (s *ClientService) setClientLimitHwidByEmailTx(tx *gorm.DB, email string, limit int) error {
+	if !isSerializedTx(tx) {
+		return errClientHwidWriteNotSerialized
 	}
 	if limit < 0 {
 		limit = 0
@@ -314,7 +465,7 @@ func trimClientHwidsForSubID(tx *gorm.DB, subID string, limit int) error {
 	}
 	var keep []int
 	if err := tx.Model(&model.ClientHwid{}).
-		Where("sub_id = ?", subID).
+		Where("sub_id = ? AND blocked = ?", subID, false).
 		Order("last_seen DESC").
 		Order("id DESC").
 		Limit(limit).
@@ -322,14 +473,14 @@ func trimClientHwidsForSubID(tx *gorm.DB, subID string, limit int) error {
 		return err
 	}
 	if len(keep) == 0 {
-		return tx.Where("sub_id = ?", subID).Delete(&model.ClientHwid{}).Error
+		return tx.Where("sub_id = ? AND blocked = ?", subID, false).Delete(&model.ClientHwid{}).Error
 	}
-	return tx.Where("sub_id = ? AND id NOT IN ?", subID, keep).Delete(&model.ClientHwid{}).Error
+	return tx.Where("sub_id = ? AND blocked = ? AND id NOT IN ?", subID, false, keep).Delete(&model.ClientHwid{}).Error
 }
 
 func clearClientHwidsBySubIDTx(tx *gorm.DB, subIDs ...string) error {
-	if tx == nil {
-		tx = database.GetDB()
+	if !isSerializedTx(tx) {
+		return errClientHwidWriteNotSerialized
 	}
 	clean := make([]string, 0, len(subIDs))
 	seen := map[string]struct{}{}

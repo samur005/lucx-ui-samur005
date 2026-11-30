@@ -1,0 +1,10 @@
+<resources>
+    <style name="AppTheme" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorSecondary">@color/accent</item>
+    </style>
+    <style name="AppTheme.Bar" parent="Theme.Material3.DayNight">
+        <item name="colorPrimary">@color/accent</item>
+    </style>
+    <style name="Fab.Round" parent=""><item name="cornerSize">50%</item></style>
+</resources>

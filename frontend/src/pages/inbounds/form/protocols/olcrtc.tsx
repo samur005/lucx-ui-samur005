@@ -4,13 +4,24 @@
 // Commercial use (including VPN resale) requires explicit written permission from the author.
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Input, InputNumber, Select, Switch, Alert } from 'antd';
+import {
+  Input,
+  InputNumber,
+  Select,
+  Switch,
+  Alert,
+  Button,
+  Space,
+  Typography,
+  message,
+} from 'antd';
 import { useFormContext, useWatch } from 'react-hook-form';
 
 import { FormField } from '@/components/form/rhf';
 import { useOutboundTags } from '@/api/queries/useOutboundTags';
+import { tunnelsApi } from '@/api/tunnels';
 
 export default function OlcrtcFields() {
   const { t } = useTranslation();
@@ -20,36 +31,66 @@ export default function OlcrtcFields() {
   const routeThroughXray = useWatch({ control, name: 'settings.routeThroughXray' }) as
     | boolean
     | undefined;
+  const udpEnabled = useWatch({ control, name: 'settings.udpEnabled' }) as boolean | undefined;
   const { data: outboundTags } = useOutboundTags();
+  const [wbMessage, wbMessageCtx] = message.useMessage();
+  const [wbBusy, setWbBusy] = useState(false);
+
+  // WB Stream room generator (session stored on Tunnels → olcRTC → WB Stream).
+  const createWbRoom = async () => {
+    setWbBusy(true);
+    try {
+      const res = await tunnelsApi.wbCreate({ apply: false });
+      if (res.success && res.obj?.room_id) {
+        setValue('settings.roomId', res.obj.room_id, { shouldDirty: true });
+        wbMessage.success(t('pages.inbounds.form.olcrtcWbCreated'));
+      } else {
+        const noSession = /not configured|no cookies/i.test(res.msg ?? '');
+        wbMessage.error(
+          noSession
+            ? t('pages.inbounds.form.olcrtcWbNoSession')
+            : res.msg || t('pages.inbounds.form.olcrtcWbFailed'),
+          6,
+        );
+      }
+    } finally {
+      setWbBusy(false);
+    }
+  };
 
   const transportOptions =
-    provider === 'telemost'
-      ? [
-          { value: 'vp8channel', label: 'vp8channel' },
-          { value: 'videochannel', label: 'videochannel' },
-        ]
-      : provider === 'wbstream'
+    provider === 'salutejazz'
+      ? [{ value: 'datachannel', label: 'datachannel' }]
+      : provider === 'telemost' || provider === 'vkcalls' || provider === 'mtslink'
         ? [
             { value: 'vp8channel', label: 'vp8channel' },
-            { value: 'seichannel', label: 'seichannel' },
             { value: 'videochannel', label: 'videochannel' },
           ]
-        : [
-            { value: 'datachannel', label: 'datachannel' },
-            { value: 'vp8channel', label: 'vp8channel' },
-            { value: 'seichannel', label: 'seichannel' },
-            { value: 'videochannel', label: 'videochannel' },
-          ];
+        : provider === 'wbstream'
+          ? [
+              { value: 'vp8channel', label: 'vp8channel' },
+              { value: 'seichannel', label: 'seichannel' },
+              { value: 'videochannel', label: 'videochannel' },
+            ]
+          : [
+              { value: 'datachannel', label: 'datachannel' },
+              { value: 'vp8channel', label: 'vp8channel' },
+              { value: 'seichannel', label: 'seichannel' },
+              { value: 'videochannel', label: 'videochannel' },
+            ];
 
   useEffect(() => {
     const allowed =
-      provider === 'telemost'
-        ? ['vp8channel', 'videochannel']
-        : provider === 'wbstream'
-          ? ['vp8channel', 'seichannel', 'videochannel']
-          : ['datachannel', 'vp8channel', 'seichannel', 'videochannel'];
+      provider === 'salutejazz'
+        ? ['datachannel']
+        : provider === 'telemost' || provider === 'vkcalls' || provider === 'mtslink'
+          ? ['vp8channel', 'videochannel']
+          : provider === 'wbstream'
+            ? ['vp8channel', 'seichannel', 'videochannel']
+            : ['datachannel', 'vp8channel', 'seichannel', 'videochannel'];
     if (!transport || allowed.includes(transport)) return;
-    setValue('settings.transport', 'vp8channel', { shouldDirty: true });
+    // Coerce to the first allowed transport so every provider lands valid.
+    setValue('settings.transport', allowed[0], { shouldDirty: true });
   }, [provider, transport, setValue]);
 
   return (
@@ -106,15 +147,37 @@ export default function OlcrtcFields() {
             { value: 'jitsi', label: 'Jitsi' },
             { value: 'telemost', label: 'Yandex Telemost' },
             { value: 'wbstream', label: 'WB Stream' },
+            { value: 'salutejazz', label: 'Sber SaluteJazz' },
+            { value: 'vkcalls', label: 'VK Calls' },
+            { value: 'mtslink', label: 'MTS Link' },
           ]}
         />
       </FormField>
+      {wbMessageCtx}
       <FormField
         name={['settings', 'roomId']}
         label={t('pages.inbounds.form.olcrtcRoomId')}
         tooltip={t('pages.inbounds.form.olcrtcRoomIdHint')}
+        extra={
+          provider === 'wbstream' ? (
+            <Space direction="vertical" size={2} style={{ marginTop: 4 }}>
+              <Button size="small" loading={wbBusy} onClick={() => void createWbRoom()}>
+                {t('pages.inbounds.form.olcrtcWbCreateRoom')}
+              </Button>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {t('pages.inbounds.form.olcrtcWbRoomHint')}
+              </Typography.Text>
+            </Space>
+          ) : undefined
+        }
       >
-        <Input placeholder="https://meet.jit.si/your-room" />
+        <Input
+          placeholder={
+            provider === 'wbstream'
+              ? 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
+              : 'https://meet.jit.si/your-room'
+          }
+        />
       </FormField>
       <FormField
         name={['settings', 'cryptoKey']}
@@ -194,6 +257,42 @@ export default function OlcrtcFields() {
       <FormField name={['settings', 'dns']} label={t('pages.inbounds.form.olcrtcDns')}>
         <Input placeholder="8.8.8.8:53" />
       </FormField>
+      <FormField
+        name={['settings', 'dtlsProfile']}
+        label={t('pages.inbounds.form.olcrtcDtlsProfile')}
+        tooltip={t('pages.inbounds.form.olcrtcDtlsProfileHint')}
+      >
+        <Select
+          options={[
+            { value: '', label: 'off' },
+            { value: 'chrome-linux-138-compat-v1', label: 'chrome-linux-138-compat-v1' },
+          ]}
+        />
+      </FormField>
+      <FormField
+        name={['settings', 'iceLocalIp']}
+        label={t('pages.inbounds.form.olcrtcIceLocalIp')}
+        tooltip={t('pages.inbounds.form.olcrtcIceLocalIpHint')}
+      >
+        <Input placeholder="10.20.30.40" />
+      </FormField>
+      <FormField
+        name={['settings', 'udpEnabled']}
+        label={t('pages.inbounds.form.olcrtcUdpEnabled')}
+        tooltip={t('pages.inbounds.form.olcrtcUdpEnabledHint')}
+        valueProp="checked"
+      >
+        <Switch />
+      </FormField>
+      {udpEnabled && (
+        <FormField
+          name={['settings', 'udpMaxFlows']}
+          label={t('pages.inbounds.form.olcrtcUdpMaxFlows')}
+          tooltip={t('pages.inbounds.form.olcrtcUdpMaxFlowsHint')}
+        >
+          <InputNumber min={0} max={65535} style={{ width: '100%' }} placeholder="1024" />
+        </FormField>
+      )}
       <FormField
         name={['settings', 'debug']}
         label={t('pages.inbounds.form.olcrtcDebug')}

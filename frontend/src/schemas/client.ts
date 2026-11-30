@@ -1,6 +1,5 @@
 import { z } from 'zod';
-
-import { normalizeAwgTimer } from '@/lib/awg/timer';
+import { OptionalClientKeepAliveSchema } from '@/schemas/primitives/keepalive';
 
 const nullableStringArray = z
   .array(z.string())
@@ -33,28 +32,33 @@ export const ClientRecordSchema = z
     auth: z.string().optional(),
     flow: z.string().optional(),
     security: z.string().optional(),
+    // Host rules the client is bound to; null/omitted preserves, empty clears.
+    clientHostRuleIds: z.array(z.number().int()).nullable().optional(),
     totalGB: z.number().optional(),
     expiryTime: z.number().optional(),
     limitIp: z.number().optional(),
     limitHwid: z.number().optional(),
+    neverLogIps: z.boolean().optional(), // LUCX-HOOK (lucx.342)
     tgId: z.union([z.number(), z.string()]).optional(),
     group: z.string().optional(),
     comment: z.string().optional(),
     enable: z.boolean().optional(),
     reset: z.number().optional(),
     resetDay: z.number().optional(),
+    resetWeekday: z.number().optional(),
     resetMax: z.number().optional(),
     trafficReset: z.string().optional(),
     trafficResetDay: z.number().optional(),
     inboundIds: nullableNumberArray.optional(),
     traffic: ClientTrafficSchema.nullable().optional(),
     reverse: z.object({ tag: z.string().optional() }).loose().nullable().optional(),
+    wireguardDevices: z.array(z.unknown()).nullable().optional(),
+    wgDeviceLimit: z.number().int().optional(),
     privateKey: z.string().optional(),
     publicKey: z.string().optional(),
     allowedIPs: z.string().optional(),
     preSharedKey: z.string().optional(),
-    // LUCX-HOOK: number or AWG3 range string ("25" / "15-25"); '0' = off
-    keepAlive: z.preprocess(normalizeAwgTimer, z.string()).optional(),
+    keepAlive: OptionalClientKeepAliveSchema,
     forwardedPorts: z.string().optional(),
     secret: z.string().optional(),
     adTag: z.string().optional(),
@@ -136,6 +140,10 @@ export const InboundOptionSchema = z
     wgPublicKey: z.string().optional(),
     wgMtu: z.number().optional(),
     wgDns: z.string().optional(),
+    // LUCX-HOOK: wgobfs — kernel-WG obfuscation presets (JSON) and wgosocks
+    // inbound settings (JSON) for phobos:// exports.
+    wgObfuscation: z.string().optional(),
+    wgosocksConfig: z.string().optional(),
     awgServer: AwgServerOptionSchema.nullable().optional(),
     tuicServer: TuicServerOptionSchema.nullable().optional(),
     // LUCX-HOOK: AWG — server public key is reused via wgPublicKey (Curve25519);
@@ -229,6 +237,9 @@ export const ClientHydrateSchema = z.object({
 export const BulkAdjustResultSchema = z.object({
   adjusted: z.number(),
   skipped: z.array(z.object({ email: z.string(), reason: z.string() })).optional(),
+  externalLinks: z
+    .object({ added: z.number().int(), skipped: z.number().int(), errors: z.number().int() })
+    .optional(),
 });
 
 export const BulkDeleteResultSchema = z.object({
@@ -293,8 +304,13 @@ export const ActiveInboundsByNodeSchema = z
   .transform((v) => v ?? {});
 
 export const GroupSummarySchema = z.object({
+  id: z.number(),
   name: z.string(),
   clientCount: z.number(),
+  hostGroupIds: z
+    .array(z.string())
+    .nullish()
+    .transform((v) => v ?? []),
   trafficUsed: z
     .number()
     .nullable()
@@ -328,6 +344,7 @@ export const ClientFormSchema = z.object({
     .string()
     .trim()
     .min(1, 'pages.clients.email')
+    .refine((v) => v !== '.' && v !== '..', 'pages.clients.emailReservedName')
     .refine((v) => !hasForbiddenClientChars(v), 'pages.clients.emailInvalidChars'),
   subId: z.string().refine((v) => !hasForbiddenClientChars(v), 'pages.clients.subIdInvalidChars'),
   uuid: z.string(),
@@ -335,17 +352,21 @@ export const ClientFormSchema = z.object({
   auth: z.string(),
   flow: z.string(),
   security: z.string(),
+  // Host rules the client is bound to; null/omitted preserves, empty clears.
+  clientHostRuleIds: z.array(z.number().int()).nullable().optional(),
   reverseTag: z.string(),
   totalGB: z.number().min(0),
   delayedStart: z.boolean(),
   delayedDays: z.number().int().min(0),
   reset: z.number().int().min(0),
   resetDay: z.number().int().min(0).max(31),
+  resetWeekday: z.number().int().min(0).max(7),
   resetMax: z.number().int().min(0),
   trafficReset: z.enum(['never', 'hourly', 'daily', 'weekly', 'monthly']),
   trafficResetDay: z.number().int().min(1).max(31),
   limitIp: z.number().int().min(0),
   limitHwid: z.number().int().min(0),
+  neverLogIps: z.boolean(), // LUCX-HOOK (lucx.342)
   tgId: z.number().int().min(0),
   group: z.string(),
   comment: z.string(),
@@ -373,7 +394,7 @@ export const ClientBulkAdjustFormSchema = z
       (v.limitHwid !== undefined && v.limitHwid !== null) ||
       (v.adTag !== undefined && v.adTag.trim() !== ''),
     {
-      message: 'pages.clients.bulkAdjustNothing',
+      error: 'pages.clients.bulkAdjustNothing',
     },
   )
   .refine(
@@ -383,7 +404,7 @@ export const ClientBulkAdjustFormSchema = z
       return /^[0-9a-fA-F]{32}$/.test(tag);
     },
     {
-      message: 'pages.inbounds.form.mtgAdTagInvalid',
+      error: 'pages.inbounds.form.mtgAdTagInvalid',
       path: ['adTag'],
     },
   );
@@ -405,6 +426,7 @@ export const ClientBulkAddFormSchema = z.object({
   expiryTime: z.number(),
   reset: z.number().int().min(0),
   resetDay: z.number().int().min(0).max(31),
+  resetWeekday: z.number().int().min(0).max(7),
   resetMax: z.number().int().min(0),
   trafficReset: z.enum(['never', 'hourly', 'daily', 'weekly', 'monthly']).optional(),
   trafficResetDay: z.number().int().min(1).max(31).optional(),
@@ -428,3 +450,26 @@ export type ClientBulkAddFormValues = z.infer<typeof ClientBulkAddFormSchema>;
 export type ClientBulkAdjustFormValues = z.infer<typeof ClientBulkAdjustFormSchema>;
 export type ClientFormValues = z.infer<typeof ClientFormSchema>;
 export type GroupSummary = z.infer<typeof GroupSummarySchema>;
+
+export const WireguardDeviceSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  enable: z.boolean(),
+  privateKey: z.string(),
+  publicKey: z.string(),
+  allowedIPs: z.array(z.string()),
+  preSharedKey: z.string().optional().default(''),
+});
+
+export const WireguardDevicesSchema = z.object({
+  limit: z.number().int(),
+  inbounds: z.array(
+    z.object({
+      inboundId: z.number().int(),
+      devices: z.array(WireguardDeviceSchema),
+    }),
+  ),
+});
+
+export type WireguardDevice = z.infer<typeof WireguardDeviceSchema>;
+export type WireguardDevices = z.infer<typeof WireguardDevicesSchema>;

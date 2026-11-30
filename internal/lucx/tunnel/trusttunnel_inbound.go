@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
+	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 )
 
 // TrustTunnelKey returns the manager key for a TrustTunnel inbound id.
@@ -25,21 +26,25 @@ func TrustTunnelKey(inboundId int) string {
 // trustTunnelInboundSettings is the JSON shape of inbound.settings for
 // protocol=trusttunnel: TrustTunnelConfig plus multi-client clients[].
 type trustTunnelInboundSettings struct {
-	Remark             string `json:"remark"`
-	Hostname           string `json:"hostname"`
-	Listen             string `json:"listen"`
-	IPv6               bool   `json:"ipv6"`
-	CertFile           string `json:"certFile"`
-	KeyFile            string `json:"keyFile"`
-	ClientDNS          string `json:"clientDns"`
-	UpstreamProtocol   string `json:"upstreamProtocol"`
-	RouteThroughXray   bool   `json:"routeThroughXray"`
-	RouteXrayPort      int    `json:"routeXrayPort"`
-	OutboundTag        string `json:"outboundTag"`
-	MetricsPort        int    `json:"metricsPort"`
-	ListenPreset       string `json:"listenPreset"`
-	ClientRandomPrefix string `json:"clientRandomPrefix"`
-	Clients            []struct {
+	Remark              string `json:"remark"`
+	Hostname            string `json:"hostname"`
+	Listen              string `json:"listen"`
+	IPv6                bool   `json:"ipv6"`
+	CertFile            string `json:"certFile"`
+	KeyFile             string `json:"keyFile"`
+	ClientDNS           string `json:"clientDns"`
+	SiteUpstream        string `json:"siteUpstream"`
+	UpstreamProtocol    string `json:"upstreamProtocol"`
+	RouteThroughXray    bool   `json:"routeThroughXray"`
+	RouteXrayPort       int    `json:"routeXrayPort"`
+	OutboundTag         string `json:"outboundTag"`
+	MetricsPort         int    `json:"metricsPort"`
+	ListenPreset        string `json:"listenPreset"`
+	ClientRandomPrefix  string `json:"clientRandomPrefix"`
+	ClientRandomAuthKey string `json:"clientRandomAuthKey"`
+	AuthFailureStatus   int    `json:"authFailureStatus"`
+	ShareTcpWithQuic    *bool  `json:"shareTcpWithQuic"`
+	Clients             []struct {
 		Email  string `json:"email"`
 		Enable bool   `json:"enable"`
 	} `json:"clients"`
@@ -55,21 +60,25 @@ func TrustTunnelConfigFromInbound(ib *model.Inbound) (TrustTunnelConfig, bool) {
 		_ = json.Unmarshal([]byte(raw), &s)
 	}
 	cfg := TrustTunnelConfig{
-		Remark:             firstNonEmpty(s.Remark, ib.Remark),
-		Enabled:            ib.Enable,
-		Hostname:           s.Hostname,
-		Listen:             s.Listen,
-		IPv6:               s.IPv6,
-		CertFile:           s.CertFile,
-		KeyFile:            s.KeyFile,
-		ClientDNS:          s.ClientDNS,
-		UpstreamProtocol:   s.UpstreamProtocol,
-		RouteThroughXray:   s.RouteThroughXray,
-		RouteXrayPort:      s.RouteXrayPort,
-		OutboundTag:        s.OutboundTag,
-		MetricsPort:        s.MetricsPort,
-		ListenPreset:       s.ListenPreset,
-		ClientRandomPrefix: s.ClientRandomPrefix,
+		Remark:              firstNonEmpty(s.Remark, ib.Remark),
+		Enabled:             ib.Enable,
+		Hostname:            s.Hostname,
+		Listen:              s.Listen,
+		IPv6:                s.IPv6,
+		CertFile:            s.CertFile,
+		KeyFile:             s.KeyFile,
+		ClientDNS:           s.ClientDNS,
+		SiteUpstream:        s.SiteUpstream,
+		UpstreamProtocol:    s.UpstreamProtocol,
+		RouteThroughXray:    s.RouteThroughXray,
+		RouteXrayPort:       s.RouteXrayPort,
+		OutboundTag:         s.OutboundTag,
+		MetricsPort:         s.MetricsPort,
+		ListenPreset:        s.ListenPreset,
+		ClientRandomPrefix:  s.ClientRandomPrefix,
+		ClientRandomAuthKey: s.ClientRandomAuthKey,
+		AuthFailureStatus:   s.AuthFailureStatus,
+		ShareTcpWithQuic:    s.ShareTcpWithQuic,
 	}.Merge()
 	if ib.Port > 0 {
 		host := "0.0.0.0"
@@ -104,11 +113,13 @@ func TrustTunnelInstanceFromInbound(ib *model.Inbound, secret []byte, panelCert,
 		return Instance{Core: TrustTunnel, Key: key, Enabled: false}, true
 	}
 	if err := cfg.Validate(); err != nil {
+		logger.Warning("tunnel: ", key, " disabled: ", err)
 		return Instance{Core: TrustTunnel, Key: key, Enabled: false}, true
 	}
 
 	certFile, keyFile := cfg.ResolveCertPaths(panelCert, panelKey)
 	if err := ValidateCertFiles(certFile, keyFile, cfg.Hostname); err != nil {
+		logger.Warning("tunnel: ", key, " disabled: ", err)
 		return Instance{Core: TrustTunnel, Key: key, Enabled: false}, true
 	}
 
@@ -152,7 +163,7 @@ func TrustTunnelInstanceFromInbound(ib *model.Inbound, secret []byte, panelCert,
 		ExtraFiles: map[string]string{
 			hostsName: cfg.RenderHostsToml(certFile, keyFile),
 			credsName: RenderTrustTunnelCredentials(users),
-			rulesName: RenderTrustTunnelRules(cfg.ClientRandomPrefix),
+			rulesName: RenderTrustTunnelRules(cfg.ClientRandomPrefix, cfg.ClientRandomAuthKey),
 		},
 		FingerprintExtra: CertFileHash(certFile),
 		ProbePort:        cfg.ListenPort(),

@@ -12,6 +12,7 @@ describe('RuleFormModal edit preserves unsurfaced fields', () => {
   afterEach(() => vi.restoreAllMocks());
 
   it('keeps a field the form does not surface (ruleTag) when saving an edit', async () => {
+    vi.spyOn(HttpUtil, 'get').mockResolvedValue(new Msg(true, '', []));
     const onConfirm = vi.fn();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
@@ -131,6 +132,76 @@ describe('RuleFormModal edit preserves unsurfaced fields', () => {
     expect(labels).toContain('peer_40 · AWG · 10.200.2.40/32');
   });
   // END LUCX-HOOK
+
+  it('does not seed inbound tags into the picker and never rewrites them (separate field)', async () => {
+    vi.spyOn(HttpUtil, 'get').mockResolvedValue(new Msg(true, '', []));
+    const onConfirm = vi.fn();
+
+    renderWithProviders(
+      <RuleFormModal
+        open
+        rule={{
+          type: 'field',
+          user: ['kept@example.com'],
+          inboundTag: ['nv-tag'],
+          outboundTag: 'direct',
+        }}
+        inboundTags={['nv-tag']}
+        outboundTags={['direct']}
+        balancerTags={[]}
+        onClose={vi.fn()}
+        onConfirm={onConfirm}
+      />,
+    );
+
+    // The rule's outbound tag lives in the inboundTag Select, not in the picker.
+    await waitFor(() => expect(screen.getByText('user:kept@example.com')).toBeTruthy());
+    expect(screen.queryByText('in:nv-tag')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    expect(onConfirm).toHaveBeenCalledWith(
+      expect.objectContaining({ user: ['kept@example.com'], inboundTag: ['nv-tag'] }),
+    );
+  });
+
+  it('erases the user chip and saves inbound-only (routing user re-add report)', async () => {
+    vi.spyOn(HttpUtil, 'get').mockResolvedValue(
+      new Msg(true, '', [{ id: 1, email: 'removed@example.com' }]),
+    );
+    const onConfirm = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    renderWithProviders(
+      <RuleFormModal
+        open
+        rule={{
+          type: 'field',
+          user: ['removed@example.com'],
+          inboundTag: ['in-1'],
+          outboundTag: 'direct',
+        }}
+        inboundTags={['in-1']}
+        outboundTags={['direct']}
+        balancerTags={[]}
+        onClose={vi.fn()}
+        onConfirm={onConfirm}
+      />,
+      { queryClient },
+    );
+
+    await waitFor(() => expect(screen.getByText('user:removed@example.com')).toBeTruthy());
+    await waitFor(() =>
+      expect(queryClient.getQueryData(['routing', 'clientPickList'])).toHaveLength(1),
+    );
+    // Deselect the user token (choosing a picked option removes it in tags mode).
+    chooseSelectOption('clientPick', 'removed@example.com · xray');
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+
+    expect(onConfirm).toHaveBeenCalledWith(
+      expect.not.objectContaining({ user: expect.anything() }),
+    );
+    expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({ inboundTag: ['in-1'] }));
+  });
 
   it('preserves a saved user that is no longer in the client list', async () => {
     vi.spyOn(HttpUtil, 'get').mockResolvedValue(

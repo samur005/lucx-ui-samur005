@@ -21,15 +21,24 @@ const (
 	TypeVanilla = "vanilla"
 )
 
+// FeatureQwdttPersonal is advertised (by /panel/api/lucx/hello only - it is
+// deliberately NOT in DefaultLucXFeatures, which is the fallback assumed for
+// nodes that report nothing) by builds whose qWDTT sidecar registers per-client
+// passwords. A master hands out personal passwords for a node-managed qWDTT
+// inbound only when its node advertises this.
+const FeatureQwdttPersonal = "qwdtt-personal"
+
 var DefaultLucXFeatures = []string{
 	"awg",
 	"mtproto",
 	"naive",
 	"olcrtc",
 	"qwdtt",
+	"openflux",
 	"mieru",
 	"trusttunnel",
 	"anytls",
+	"tproxy",
 	"cluster",
 	"cover",
 	"gateway",
@@ -40,9 +49,11 @@ var LucXOnlyProtocols = map[string]bool{
 	"naive":       true,
 	"olcrtc":      true,
 	"qwdtt":       true,
+	"openflux":    true,
 	"mieru":       true,
 	"trusttunnel": true,
 	"anytls":      true,
+	"tproxy":      true,
 	"cover":       true,
 	"gateway":     true,
 }

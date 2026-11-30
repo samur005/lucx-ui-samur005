@@ -1,15 +1,10 @@
 import { useTranslation } from 'react-i18next';
-import { Card, Tooltip } from 'antd';
-import {
-  ClockCircleOutlined,
-  DatabaseOutlined,
-  EyeInvisibleOutlined,
-  EyeOutlined,
-  GlobalOutlined,
-} from '@ant-design/icons';
+import { Card } from 'antd';
+import { ClockCircleOutlined, DatabaseOutlined, GlobalOutlined } from '@ant-design/icons';
+
+import { IpVisibilityToggle } from '@/components/ui';
 
 import { SizeFormatter, TimeFormatter } from '@/utils';
-import { activateOnKey } from '@/utils/a11y';
 import type { Status } from '@/models/status';
 
 interface SystemStripProps {
@@ -26,7 +21,7 @@ export default function SystemStrip({ status, showIp, onToggleIp }: SystemStripP
       <div className="ov-strip-grid">
         <div className="ov-strip-cell">
           <div className="ov-kicker ov-kicker-icon">
-            <ClockCircleOutlined />
+            <ClockCircleOutlined aria-hidden />
             {t('pages.index.uptime')}
           </div>
           <div className="ov-strip-split">
@@ -38,15 +33,19 @@ export default function SystemStrip({ status, showIp, onToggleIp }: SystemStripP
             </div>
             <span className="ov-strip-split-sep" />
             <div>
-              <div className="ov-strip-sub">OS</div>
-              <div className="ov-strip-value">{TimeFormatter.formatSecond(status.uptime)}</div>
+              <div className="ov-strip-sub">
+                {status.resourceScope === 'container' ? 'CT' : 'OS'}
+              </div>
+              <div className="ov-strip-value">
+                {status.metricAvailable('uptime') ? TimeFormatter.formatSecond(status.uptime) : '—'}
+              </div>
             </div>
           </div>
         </div>
 
         <div className="ov-strip-cell">
           <div className="ov-kicker ov-kicker-icon">
-            <DatabaseOutlined />
+            <DatabaseOutlined aria-hidden />
             {t('pages.index.panel')}
           </div>
           <div className="ov-strip-split">
@@ -64,33 +63,20 @@ export default function SystemStrip({ status, showIp, onToggleIp }: SystemStripP
 
         <div className="ov-strip-cell">
           <div className="ov-kicker ov-kicker-icon">
-            <GlobalOutlined />
+            <GlobalOutlined aria-hidden />
             {t('pages.index.ipAddresses')}
-            <Tooltip title={t('pages.index.toggleIpVisibility')}>
-              {showIp ? (
-                <EyeOutlined
-                  className="ip-toggle-icon"
-                  role="button"
-                  tabIndex={0}
-                  aria-label={t('pages.index.toggleIpVisibility')}
-                  onClick={onToggleIp}
-                  onKeyDown={activateOnKey(onToggleIp)}
-                />
-              ) : (
-                <EyeInvisibleOutlined
-                  className="ip-toggle-icon"
-                  role="button"
-                  tabIndex={0}
-                  aria-label={t('pages.index.toggleIpVisibility')}
-                  onClick={onToggleIp}
-                  onKeyDown={activateOnKey(onToggleIp)}
-                />
-              )}
-            </Tooltip>
+            <IpVisibilityToggle visible={showIp} onToggle={onToggleIp} />
           </div>
           <div className={`ov-ip${showIp ? '' : ' ip-hidden'}`}>
             <div className="ov-mono">{status.publicIP.ipv4}</div>
             <div className="ov-mono ov-ip-v6">{status.publicIP.ipv6}</div>
+            {/* LUCX-HOOK: other public IPs bound to the host interfaces */}
+            {status.publicIP.extra?.map((ip) => (
+              <div key={ip} className="ov-mono ov-ip-v6">
+                {ip}
+              </div>
+            ))}
+            {/* END LUCX-HOOK */}
           </div>
         </div>
       </div>

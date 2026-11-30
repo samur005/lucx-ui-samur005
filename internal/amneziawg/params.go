@@ -37,11 +37,23 @@ func randInt(min, max int) int {
 // link, before AmneziaWG's own S4 transport junk is prepended.
 const DefaultMTU = 1420
 
+// MaxMTU bounds the tunnel MTU: amneziawg-go keeps it as an int32, and a wider value wraps.
+const MaxMTU = 65535
+
+// ValidateMTU refuses an MTU past MaxMTU before it is saved; 0 means the default.
+func ValidateMTU(mtu int) error {
+	if mtu < 0 || mtu > MaxMTU {
+		return fmt.Errorf("invalid mtu %d (must be 0..%d)", mtu, MaxMTU)
+	}
+	return nil
+}
+
 // EffectiveMTU is the admin's value when set, else DefaultMTU minus S4: s4 junk
 // is prepended to every transport packet and never clamped against the MTU.
 func EffectiveMTU(configuredMTU, s4 int) int {
 	if configuredMTU > 0 {
-		return configuredMTU
+		// A row saved before ValidateMTU existed may still carry a wider value.
+		return min(configuredMTU, MaxMTU)
 	}
 	return max(DefaultMTU-max(s4, 0), 1280)
 }
@@ -137,10 +149,56 @@ func generateHValues() [4]string {
 // Padded handshake messages (148+S1, 92+S2, 64+S3 bytes) must fit the smallest receive
 // buffer amneziawg-go has: MaxSegmentSize 1700 on iOS (device/queueconstants_ios.go).
 const (
-	maxS1 = 1700 - 148
-	maxS2 = 1700 - 92
-	maxS3 = 1700 - 64
+	maxServerS1 = 1700 - 148
+	maxServerS2 = 1700 - 92
+	maxServerS3 = 1700 - 64
 )
+
+// ValidateServerObfuscation adds the receive-buffer bounds to ValidateObfuscation:
+// an inbound's peers may be iOS clients, which cannot receive a larger handshake.
+func ValidateServerObfuscation(o Obfuscation31) error {
+	if err := ValidateObfuscation(o); err != nil {
+		return err
+	}
+	for _, f := range []struct {
+		name   string
+		v, max int
+	}{{"S1", o.S1, maxServerS1}, {"S2", o.S2, maxServerS2}, {"S3", o.S3, maxServerS3}} {
+		if f.v > f.max {
+			return fmt.Errorf("invalid %s value %d (must be 0..%d so every client can receive it)", f.name, f.v, f.max)
+		}
+	}
+	return nil
+}
+
+const (
+	// maxJunkPackets is the Jc range AmneziaWG documents.
+	maxJunkPackets = 128
+	// maxPreamblePacket is amneziawg-go's MaxSegmentSize: each junk and signature packet is one datagram.
+	maxPreamblePacket = 65535
+)
+
+// ValidateHandshakePreamble bounds what every handshake initiation allocates: Jc junk
+// packets of Jmin..Jmax bytes and the I1-I5 signature packets. Device setup runs it too.
+func ValidateHandshakePreamble(o Obfuscation31) error {
+	if o.Jmin > o.Jmax {
+		return fmt.Errorf("invalid Jmin/Jmax: %d must not exceed %d", o.Jmin, o.Jmax)
+	}
+	for _, f := range []struct {
+		name   string
+		v, max int
+	}{{"Jc", o.Jc, maxJunkPackets}, {"Jmin", o.Jmin, maxPreamblePacket}, {"Jmax", o.Jmax, maxPreamblePacket}} {
+		if f.v < 0 || f.v > f.max {
+			return fmt.Errorf("invalid %s value %d (must be 0..%d)", f.name, f.v, f.max)
+		}
+	}
+	for i, spec := range []string{o.I1, o.I2, o.I3, o.I4, o.I5} {
+		if err := validateObfChain(spec); err != nil {
+			return fmt.Errorf("invalid I%d: %w", i+1, err)
+		}
+	}
+	return nil
+}
 
 // ValidateObfuscation rejects malformed parameters before they are saved, so
 // a bad manual entry can't break the embedded amneziawg-go device's own
@@ -149,29 +207,22 @@ const (
 // are allowed (they fall back to a default); each accepts an integer or a
 // "100-800" range.
 func ValidateObfuscation(o Obfuscation31) error {
-	if o.Jmin > o.Jmax {
-		return fmt.Errorf("invalid Jmin/Jmax: %d must not exceed %d", o.Jmin, o.Jmax)
+	if err := ValidateHandshakePreamble(o); err != nil {
+		return err
 	}
-	// jc/jmin/jmax: amneziawg-go's uint32 UAPI width (device/uapi.go), wider fails IpcSet.
+	// amneziawg-go parses s1-s3 as uint16 (device/uapi.go); a wider value makes IpcSet
+	// reject the whole device.
 	for _, f := range []struct {
 		name string
 		v    int
 		max  int64
 	}{
-		{"Jc", o.Jc, math.MaxUint32},
-		{"Jmin", o.Jmin, math.MaxUint32},
-		{"Jmax", o.Jmax, math.MaxUint32},
-		{"S1", o.S1, maxS1},
-		{"S2", o.S2, maxS2},
-		{"S3", o.S3, maxS3},
+		{"S1", o.S1, math.MaxUint16},
+		{"S2", o.S2, math.MaxUint16},
+		{"S3", o.S3, math.MaxUint16},
 	} {
 		if int64(f.v) < 0 || int64(f.v) > f.max {
 			return fmt.Errorf("invalid %s value %d (must be 0..%d)", f.name, f.v, f.max)
-		}
-	}
-	for i, spec := range []string{o.I1, o.I2, o.I3, o.I4, o.I5} {
-		if err := validateObfChain(spec); err != nil {
-			return fmt.Errorf("invalid I%d: %w", i+1, err)
 		}
 	}
 	if o.S4 < 0 || o.S4 > 32 {
@@ -245,6 +296,7 @@ func validateObfChain(spec string) error {
 		return nil
 	}
 	remaining := spec
+	total := 0
 	for {
 		start := strings.IndexByte(remaining, '<')
 		if start == -1 {
@@ -260,6 +312,29 @@ func validateObfChain(spec string) error {
 		}
 		if !obfChainTags[fields[0]] {
 			return fmt.Errorf("spec %q uses unknown tag <%s>", spec, fields[0])
+		}
+		// The packet is built once per handshake initiation, so what it allocates is bounded.
+		switch fields[0] {
+		case "r", "rc", "rd", "dz":
+			n := -1
+			if len(fields) == 2 {
+				if v, err := strconv.Atoi(fields[1]); err == nil {
+					n = v
+				}
+			}
+			if n < 0 || n > maxPreamblePacket {
+				return fmt.Errorf("spec %q: <%s> needs a length of 0..%d", spec, fields[0], maxPreamblePacket)
+			}
+			total += n
+		case "b":
+			if len(fields) == 2 {
+				total += len(strings.TrimPrefix(fields[1], "0x")) / 2
+			}
+		case "t":
+			total += 4
+		}
+		if total > maxPreamblePacket {
+			return fmt.Errorf("spec %q builds more than %d bytes", spec, maxPreamblePacket)
 		}
 		remaining = remaining[start+end+1:]
 	}
@@ -348,14 +423,8 @@ func ValidateSubnetIPv4(subnetIP string, subnetCIDR int) error {
 	return nil
 }
 
-// ValidateConfigValue rejects control characters in any value interpolated
-// verbatim into a rendered .conf: a newline re-opens an [Interface] section
-// whose "PostUp = ..." runs as root the moment whoever downloaded that
-// config -- the client app, or an admin importing it into the official
-// awg-quick CLI directly -- applies it. The panel's own server side never
-// runs awg-quick itself (internal/amneziawgnet applies config via
-// amneziawg-go's UAPI, not a parsed text file), but this exact value still
-// reaches a real text-based config downstream. field names the value.
+// ValidateConfigValue rejects control characters in values written to AWG configs,
+// preventing newline injection into config directives and awg-quick hooks.
 func ValidateConfigValue(field, v string) error {
 	for _, r := range v {
 		if r == '\n' || r == '\r' || r < 0x20 || r == 0x7f {
@@ -365,33 +434,12 @@ func ValidateConfigValue(field, v string) error {
 	return nil
 }
 
-// negativeCountTag finds a junk-packet tag whose count is negative. Space after
-// the bracket and a missing closing bracket both have to be tolerated: this
-// engine splits a tag with strings.Fields, so leading space is not part of the
-// key, and the kernel's strsep returns the whole remainder with no separator.
+// LUCX-HOOK: gate in front of IpcSet. A negative count panics the engine;
+// <c> is kernel-only and aborts after replace_peers has wiped every peer.
 var negativeCountTag = regexp.MustCompile(`<\s*(r|rc|rd|dz)\s+-\d+\s*>?`)
 
-// kernelOnlyTag finds <c>, the one tag the kernel module has and this engine
-// does not. Lenient in the same two ways, for the same two reasons.
 var kernelOnlyTag = regexp.MustCompile(`<\s*c\s*>?`)
 
-// ValidateIFieldRuntimeSafe rejects an I1-I5 descriptor that would leave the
-// embedded engine worse off than not applying it at all.
-//
-// A negative count: every counted tag is read with strconv.Atoi, which takes
-// the minus, and ObfuscatedLen returns it unchanged, so the first handshake
-// slices with a negative length. That panic surfaces in a timer goroutine with
-// no recover anywhere on the stack, ending the whole process — minutes after a
-// save that looked successful.
-//
-// <c>: IpcSetOperation stops on the unknown tag, but only after private_key,
-// listen_port and replace_peers=true have been applied. The device is left
-// holding the port with every peer wiped, and the padding, H-fields and timers
-// of the aborted merge are lost.
-//
-// Deliberately narrow: this is the gate in front of IpcSet, not a grammar
-// check. A descriptor that merely fails to obfuscate is not worth a dead
-// tunnel, and refusing one on save would repeat lucx.191.
 func ValidateIFieldRuntimeSafe(field, v string) error {
 	if m := negativeCountTag.FindString(v); m != "" {
 		return fmt.Errorf("invalid %s: %s has a negative count, which crashes the tunnel engine", field, m)

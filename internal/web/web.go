@@ -6,25 +6,35 @@ import (
 	"context"
 	"crypto/tls"
 	"embed"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/mhsanaei/3x-ui/v3/internal/amneziawgkern"
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawgnet"
 	"github.com/mhsanaei/3x-ui/v3/internal/awg" // LUCX-HOOK: AWG sidecar
 	"github.com/mhsanaei/3x-ui/v3/internal/config"
 	"github.com/mhsanaei/3x-ui/v3/internal/eventbus"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
-	"github.com/mhsanaei/3x-ui/v3/internal/lucx/tunnel" // LUCX-HOOK: tunnel sidecars (NaiveProxy)
+	"github.com/mhsanaei/3x-ui/v3/internal/lucx/plugin"             // LUCX-HOOK: sidecar plugins
+	"github.com/mhsanaei/3x-ui/v3/internal/lucx/tunnel"             // LUCX-HOOK: tunnel sidecars (NaiveProxy)
+	kernelwg "github.com/mhsanaei/3x-ui/v3/internal/lucx/wireguard" // LUCX-HOOK: standard kernel WireGuard
 	"github.com/mhsanaei/3x-ui/v3/internal/mtproto"
+	"github.com/mhsanaei/3x-ui/v3/internal/sub" // LUCX-HOOK: stage 3d subscription seam
 	"github.com/mhsanaei/3x-ui/v3/internal/tuic"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/cronspec"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/crypto"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/sys"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/controller"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/job"
@@ -37,6 +47,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service/email"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service/panel"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service/tgbot"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/service/wechat"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/websocket"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
@@ -59,22 +70,23 @@ var distFS embed.FS
 
 var startTime = time.Now()
 
+// A scheduler reload must retain the unacknowledged sample and its collector baselines.
+var xrayTrafficJob = job.NewXrayTrafficJob()
+
 // cronPanicLogger adapts the package logger to cron's Printf-style logger so a
 // panicking scheduled job is recovered and logged instead of crashing the panel.
 type cronPanicLogger struct{}
 
 func (cronPanicLogger) Printf(format string, args ...any) { logger.Errorf(format, args...) }
 
-// wrapDistFS adapts the embedded `dist/` directory so it can be mounted
-// as the panel's `/assets/` static route. Vite emits its bundled JS/CSS
-// under `dist/assets/`; serving the FS rooted at `dist/assets` makes
-// `/assets/<hash>.js` URLs resolve directly.
+// wrapDistFS serves the embedded `dist/assets` tree (Vite's bundled JS/CSS) as the panel's
+// `/assets/` route; a named field keeps embed.FS's ReadFile, rooted at `dist`, unpromoted.
 type wrapDistFS struct {
-	embed.FS
+	dist embed.FS
 }
 
 func (f *wrapDistFS) Open(name string) (fs.File, error) {
-	file, err := f.FS.Open("dist/assets/" + name)
+	file, err := f.dist.Open("dist/assets/" + name)
 	if err != nil {
 		return nil, err
 	}
@@ -127,34 +139,35 @@ type Server struct {
 	tgbotService   tgbot.Tgbot
 	discordService *discord.DiscordService
 	discordGateway *discord.GatewayClient
+	wechatService  *wechat.Service
 
 	wsHub *websocket.Hub
 
 	bus                  *eventbus.Bus
 	cron                 *cron.Cron
 	discordNotifyEntryID cron.EntryID
+	wechatNotifyEntryID  cron.EntryID
+	cpuAlarmEntryID      cron.EntryID
+	memoryAlarmEntryID   cron.EntryID
+	wechatScheduleMu     sync.Mutex
+	wechatScheduler      *cron.Cron
+	wechatReportSpec     string
 
 	ctx    context.Context
 	cancel context.CancelFunc
 }
 
-// NewServer creates a new web server instance with a cancellable context.
-func NewServer() *Server {
+// NewServer installs the share-link provider before anything serves, so an early link request
+// no longer gets "sub link provider not registered".
+func NewServer(subLinkProvider service.SubLinkProvider) *Server {
+	if subLinkProvider != nil {
+		service.RegisterSubLinkProvider(subLinkProvider)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
 		ctx:    ctx,
 		cancel: cancel,
 	}
-}
-
-func (s *Server) isDirectHTTPSConfigured() bool {
-	certFile, certErr := s.settingService.GetCertFile()
-	keyFile, keyErr := s.settingService.GetKeyFile()
-	if certErr != nil || keyErr != nil || certFile == "" || keyFile == "" {
-		return false
-	}
-	_, err := tls.LoadX509KeyPair(certFile, keyFile)
-	return err == nil
 }
 
 // initRouter initializes Gin, registers middleware, templates, static
@@ -169,7 +182,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	}
 
 	engine := gin.Default()
-	directHTTPS := s.isDirectHTTPSConfigured()
+	directHTTPS := s.settingService.DirectHTTPSConfigured()
 	sendHSTS := directHTTPS && !config.IsSkipHSTS()
 	engine.Use(middleware.SecurityHeadersMiddleware(sendHSTS))
 
@@ -182,7 +195,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	const maxRequestBodyBytes = 10 << 20 // 10 MiB
 	// LUCX-HOOK: the tunnel core binary upload (~50 MB caddy build) is exempt
 	// from the global body limit, like the DB import.
-	engine.Use(middleware.MaxBodyBytes(maxRequestBodyBytes, "/panel/api/server/importDB", "/panel/api/tunnel/naive/upload", "/panel/api/tunnel/olcrtc/upload", "/panel/api/tunnel/qwdtt/upload", "/panel/api/tunnel/csqtt/upload", "/panel/api/tunnel/mieru/upload", "/panel/api/tunnel/trusttunnel/upload", "/panel/api/tunnel/anytls/upload", "/panel/api/tunnel/tproxy/upload", "/panel/api/tunnel/mtproxy/upload", "/panel/api/tunnel/tproxy/uploadSite", "/panel/api/sidecar-outbounds/upload/naive", "/panel/api/sidecar-outbounds/upload/mieru", "/panel/api/sidecar-outbounds/upload/trusttunnel"))
+	engine.Use(middleware.MaxBodyBytes(maxRequestBodyBytes, "/panel/api/server/importDB", "/panel/api/tunnel/naive/upload", "/panel/api/tunnel/olcrtc/upload", "/panel/api/tunnel/qwdtt/upload", "/panel/api/tunnel/csqtt/upload", "/panel/api/tunnel/masterdns/upload", "/panel/api/tunnel/openflux/upload", "/panel/api/tunnel/mieru/upload", "/panel/api/tunnel/trusttunnel/upload", "/panel/api/tunnel/anytls/upload", "/panel/api/tunnel/tproxy/upload", "/panel/api/tunnel/mtproxy/upload", "/panel/api/tunnel/tproxy/uploadSite", "/panel/api/sidecar-outbounds/upload/naive", "/panel/api/sidecar-outbounds/upload/mieru", "/panel/api/sidecar-outbounds/upload/trusttunnel"))
 	// END LUCX-HOOK
 
 	webDomain, err := s.settingService.GetWebDomain()
@@ -203,8 +216,10 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	if err != nil {
 		return nil, err
 	}
-	engine.Use(gzip.Gzip(gzip.DefaultCompression))
 	assetsBasePath := basePath + "assets/"
+	// The bundles are served below from a gzip copy made once per file: compressing them
+	// per request lets every stalled download pin its own compressor until WriteTimeout.
+	engine.Use(gzip.Gzip(gzip.DefaultCompression, gzip.WithExcludedPaths([]string{assetsBasePath})))
 
 	store := cookie.NewStore(secret)
 	// Configure default session cookie options, including expiration (MaxAge)
@@ -242,11 +257,11 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 	// so the Vite watcher's incremental rebuilds show up without
 	// restarting the binary; in prod we serve the embedded dist FS
 	// rooted at `dist/assets/`.
+	var assetsFS fs.FS = &wrapDistFS{dist: distFS}
 	if config.IsDebug() {
-		engine.StaticFS(basePath+"assets", http.FS(os.DirFS("internal/web/dist/assets")))
-	} else {
-		engine.StaticFS(basePath+"assets", http.FS(&wrapDistFS{FS: distFS}))
+		assetsFS = os.DirFS("internal/web/dist/assets")
 	}
+	engine.Group(basePath+"assets", middleware.GzipStatic(assetsFS)).StaticFS("/", http.FS(assetsFS))
 
 	// Hand the embedded `dist/` filesystem to the controller package
 	// before any HTML-serving controller is constructed. Phase 8
@@ -262,7 +277,7 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 
 	s.index = controller.NewIndexController(g)
 	s.panel = controller.NewXUIController(g)
-	s.api = controller.NewAPIController(g)
+	s.api = controller.NewAPIController(g, engine)
 
 	// Initialize WebSocket hub
 	s.wsHub = websocket.NewHub()
@@ -281,10 +296,21 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 
 	// Let unknown panel document routes fall back to the SPA shell, while every
 	// non-SPA miss still returns a hard 404.
+	// LUCX-HOOK: optional decoy site (lucx.342): every non-SPA miss outside the
+	// base path is proxied to the configured plain-HTTP site instead of a 404.
+	decoy := decoyProxy(s.settingService)
+	// END LUCX-HOOK
 	engine.NoRoute(func(c *gin.Context) {
 		if s.panel.HandleNoRoutePanelSPA(c) {
 			return
 		}
+		// LUCX-HOOK: serve the decoy site (lucx.342)
+		if decoy != nil && !strings.HasPrefix(c.Request.URL.Path, basePath) {
+			decoy.ServeHTTP(c.Writer, c.Request)
+			c.Abort()
+			return
+		}
+		// END LUCX-HOOK
 		c.AbortWithStatus(http.StatusNotFound)
 	})
 
@@ -299,17 +325,20 @@ func (s *Server) initRouter() (*gin.Engine, error) {
 // counters.
 const (
 	cadenceXrayRunning   = "@every 1s"
+	cadenceRealityWatch  = "@every 10m"
 	cadenceXrayRestart   = "@every 30s"
 	cadenceXrayTraffic   = "@every 5s"
 	cadenceMtproto       = "@every 10s"
 	cadenceAwg           = "@every 10s" // LUCX-HOOK: AWG sidecar reconcile + traffic
 	cadenceTunnel        = "@every 10s" // LUCX-HOOK: tunnel sidecars reconcile + Naive traffic/online
+	cadenceScanguard     = "@every 30m" // LUCX-HOOK: scanner guard list refresh + INPUT rule re-ensure
 	cadenceAmneziaWG     = "@every 10s"
 	cadenceTuic          = "@every 10s"
 	cadenceClientIPScan  = "@every 10s"
 	cadenceNodeHeartbeat = "@every 5s"
 	cadenceNodeTraffic   = "@every 5s"
 	cadenceOutboundSub   = "@every 5m"
+	cadenceCsqttMembers  = "@every 30s"
 	cadenceReapOrphans   = "@every 5m"
 	cadenceRemoteRouting = "@every 5m"
 	cadenceXrayLogPrune  = "@every 10m"
@@ -324,7 +353,7 @@ const (
 // jobs) which the panel relies on for periodic maintenance and monitoring.
 func (s *Server) startTask(restartXray bool, loc *time.Location) {
 	if restartXray {
-		err := s.xrayService.RestartXray(true)
+		err := s.xrayService.RestartXrayFrom(true, service.XrayOriginPanelStartup)
 		if err != nil {
 			logger.Warning("start xray failed:", err)
 		}
@@ -339,7 +368,7 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 
 	go func() {
 		time.Sleep(time.Second * 5)
-		_, _ = s.cron.AddJob(cadenceXrayTraffic, job.NewXrayTrafficJob())
+		_, _ = s.cron.AddJob(cadenceXrayTraffic, xrayTrafficJob)
 	}()
 
 	// Reconcile mtproto (mtg) sidecars and scrape their traffic
@@ -350,11 +379,20 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 	awgJob := job.NewAwgJob()
 	_, _ = s.cron.AddJob(cadenceAwg, awgJob)
 	go awgJob.Run()
+	kernelWGJob := job.NewKernelWireguardJob()
+	_, _ = s.cron.AddJob(cadenceAwg, kernelWGJob)
+	go kernelWGJob.Run()
 	// END LUCX-HOOK
 	// LUCX-HOOK: Reconcile tunnel sidecars (NaiveProxy caddy) and revive crashes
 	tunnelJob := job.NewTunnelJob()
 	_, _ = s.cron.AddJob(cadenceTunnel, tunnelJob)
 	go tunnelJob.Run()
+	// END LUCX-HOOK
+	// LUCX-HOOK: Scanner guard — re-ensure ipset INPUT rules (they die with
+	// iptables flush / reboot) and refresh the blocklists on cadence.
+	scanguardJob := job.NewScanguardJob()
+	_, _ = s.cron.AddJob(cadenceScanguard, scanguardJob)
+	go scanguardJob.Run()
 	// END LUCX-HOOK
 
 	// Reconcile embedded AmneziaWG interfaces; traffic rides Xray's own stats
@@ -375,6 +413,7 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 
 	// Outbound subscription auto-refresh (respects per-sub updateInterval)
 	_, _ = s.cron.AddJob(cadenceOutboundSub, job.NewOutboundSubscriptionJob())
+	_, _ = s.cron.AddJob(cadenceCsqttMembers, job.NewCsqttMembersJob())
 
 	_, _ = s.cron.AddJob(cadenceReapOrphans, job.NewReapSyncOrphansJob())
 
@@ -391,6 +430,7 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 	_, _ = s.cron.AddJob("@daily", job.NewLogRetentionJob())
 	// END LUCX-HOOK
 	_, _ = s.cron.AddJob("@hourly", job.NewWarpIpJob())
+	_, _ = s.cron.AddJob(cadenceRealityWatch, job.NewRealityWatchJob())
 
 	// Inbound traffic reset jobs
 	// Run every hour
@@ -404,13 +444,9 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 
 	// LDAP sync scheduling
 	if ldapEnabled, _ := s.settingService.GetLdapEnable(); ldapEnabled {
-		runtime, err := s.settingService.GetLdapSyncCron()
-		if err != nil || runtime == "" {
-			runtime = "@every 1m"
-		}
-		j := job.NewLdapSyncJob()
+		runtime, _ := s.settingService.GetLdapSyncCron()
 		// job has zero-value services with method receivers that read settings on demand
-		_, _ = s.cron.AddJob(runtime, j)
+		scheduleSettingJob(s.cron, "LDAP sync", runtime, "@every 1m", job.NewLdapSyncJob())
 	}
 
 	// Telegram-bot–dependent jobs: periodic stats report + callback-hash cleanup.
@@ -418,16 +454,9 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 	if (err == nil) && isTgbotenabled {
 		runtime, err := s.settingService.GetTgbotRuntime()
 		if err != nil {
-			logger.Warningf("Add NewStatsNotifyJob: failed to load runtime: %v; using default @daily", err)
-			runtime = "@daily"
-		} else if strings.TrimSpace(runtime) == "" {
-			logger.Warning("Add NewStatsNotifyJob runtime is empty, using default @daily")
-			runtime = "@daily"
+			logger.Warningf("Telegram notify: failed to load runtime: %v", err)
 		}
-		logger.Infof("Tg notify enabled,run at %s", runtime)
-		if _, err = s.cron.AddJob(runtime, job.NewStatsNotifyJob()); err != nil {
-			logger.Warningf("Add NewStatsNotifyJob: failed to schedule runtime %q: %v", runtime, err)
-		}
+		scheduleSettingJob(s.cron, "Telegram notify", runtime, "@daily", job.NewStatsNotifyJob())
 
 		// check for Telegram bot callback query hash storage reset
 		_, _ = s.cron.AddJob(cadenceCheckHash, job.NewCheckHashStorageJob())
@@ -438,29 +467,12 @@ func (s *Server) startTask(restartXray bool, loc *time.Location) {
 	if (err == nil) && isDiscordEnabled {
 		runtime, err := s.settingService.GetDiscordRunTime()
 		if err != nil {
-			logger.Warningf("Add NewDiscordNotifyJob: failed to load runtime: %v; using default @daily", err)
-			runtime = "@daily"
-		} else if strings.TrimSpace(runtime) == "" {
-			logger.Warning("Add NewDiscordNotifyJob runtime is empty, using default @daily")
-			runtime = "@daily"
+			logger.Warningf("Discord notify: failed to load runtime: %v", err)
 		}
-		logger.Infof("Discord notify enabled, run at %s", runtime)
-		if entryID, err := s.cron.AddJob(runtime, job.NewDiscordNotifyJob(s.discordService)); err != nil {
-			logger.Warningf("Add NewDiscordNotifyJob: failed to schedule runtime %q: %v", runtime, err)
-		} else {
-			s.discordNotifyEntryID = entryID
-		}
+		s.discordNotifyEntryID = scheduleSettingJob(s.cron, "Discord notify", runtime, "@daily", job.NewDiscordNotifyJob(s.discordService))
 	}
 
-	// CPU monitor publishes cpu.high events; register it whenever any notifier
-	// (Telegram or Email) wants them, independent of the Telegram bot being on.
-	if s.cpuAlarmWanted() {
-		_, _ = s.cron.AddJob(cadenceCPUAlarm, job.NewCheckCpuJob())
-	}
-	// Memory monitor publishes memory.high events; register it whenever any notifier wants them.
-	if s.memoryAlarmWanted() {
-		_, _ = s.cron.AddJob(cadenceMemoryAlarm, job.NewCheckMemJob())
-	}
+	s.reloadWechatJobs()
 
 	if mins := sys.MemoryReleaseIntervalMinutes(); mins > 0 {
 		_, _ = s.cron.AddJob(fmt.Sprintf("@every %dm", mins), job.NewMemoryReleaseJob())
@@ -506,6 +518,13 @@ func (s *Server) cpuAlarmWanted() bool {
 			return true
 		}
 	}
+	if on, _ := s.settingService.GetWechatEnable(); on {
+		events, _ := s.settingService.GetWechatEnabledEvents()
+		threshold, _ := s.settingService.GetWechatCpu()
+		if wants(events, threshold) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -540,6 +559,13 @@ func (s *Server) memoryAlarmWanted() bool {
 		events, _ := s.settingService.GetDiscordEnabledEvents()
 		mem, _ := s.settingService.GetDiscordMemory()
 		if wants(events, mem) {
+			return true
+		}
+	}
+	if on, _ := s.settingService.GetWechatEnable(); on {
+		events, _ := s.settingService.GetWechatEnabledEvents()
+		threshold, _ := s.settingService.GetWechatMemory()
+		if wants(events, threshold) {
 			return true
 		}
 	}
@@ -588,11 +614,9 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
 	// add/update/delete to either the local xray or a remote node panel.
 	// The closures bridge into XrayService (which owns the running xray
 	// process state) without forcing the runtime package to import service.
-	runtime.SetManager(runtime.NewManager(runtime.LocalDeps{
-		APIPort:        func() int { return s.xrayService.GetXrayAPIPort() },
-		SetNeedRestart: func() { s.xrayService.SetToNeedRestart() },
-	}))
-	runtime.GetManager().SetNodeEgressResolver(&s.settingService)
+	mgr := runtime.NewManager(s.xrayService.LocalRuntimeDeps())
+	runtime.SetManager(mgr)
+	mgr.SetNodeEgressResolver(&s.settingService)
 	// Supply the master client certificate for nodes in mtls mode. Issued lazily
 	// from the node CA on first use; runtime stays free of a service import.
 	runtime.SetMasterClientCertProvider(func() (tls.Certificate, error) {
@@ -620,15 +644,14 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
 	if err != nil {
 		return err
 	}
-	port, err := s.settingService.GetPort()
+	port, err := s.settingService.GetListenPort()
 	if err != nil {
 		return err
 	}
-	if envPort, configured, envErr := config.GetPortOverride(); configured {
+	if _, configured, envErr := config.GetPortOverride(); configured {
 		if envErr != nil {
 			logger.Warning("Ignoring invalid XUI_PORT; using configured web port:", port, envErr)
 		} else {
-			port = envPort
 			logger.Info("Using XUI_PORT override for web panel port:", port)
 		}
 	}
@@ -637,18 +660,29 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
 	if err != nil {
 		return err
 	}
+	listener = network.NewLimitListener(listener, network.MaxPanelConns, network.MaxPanelConnsPerSource)
 	if certFile != "" || keyFile != "" {
 		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err == nil {
 			c := &tls.Config{
 				Certificates: []tls.Certificate{cert},
 			}
+			// LUCX-HOOK: a visit by bare IP must not reveal the panel domain.
+			if err := crypto.HideCertWithoutSNI(c); err != nil {
+				logger.Warning("web: generic no-SNI certificate:", err)
+			}
+			// END LUCX-HOOK
 			// Opt-in node mTLS: when a trust CA is configured, request and verify
 			// client certs (VerifyClientCertIfGiven keeps browsers working). With
 			// no CA the listener is unchanged.
-			if pool, perr := s.settingService.NodeMtlsClientCAPool(); perr != nil {
-				logger.Warning("node mTLS: failed to build client CA trust pool:", perr)
-			} else if pool != nil {
+			pool, perr := s.settingService.NodeMtlsClientCAPool()
+			switch {
+			case errors.Is(perr, service.ErrNodeMtlsTrustBundleInvalid):
+				logger.Error("Node mTLS is configured but its trust bundle will not parse, so client certificates are not accepted:", perr)
+			case perr != nil:
+				logger.Error("Node mTLS trust bundle could not be read, so client certificates are not accepted:", perr)
+			}
+			if pool != nil {
 				applyNodeMtls(c, pool)
 				logger.Info("Node mTLS enabled: verifying client certificates for the node API")
 			}
@@ -680,6 +714,34 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
 	job.EventBus = s.bus
 	tgbot.EventBus = s.bus
 
+	// LUCX-HOOK: plugins declare `events` in apiVersion 1 and receive bus
+	// events over their unix socket (stage 3b).
+	plugin.SetEventBus(s.bus)
+	// LUCX-HOOK: stage 3c panel API seam — arm the token matcher, hand the
+	// plugins the loopback panel URL and the configured bot credentials.
+	plugin.LoadPanelTokens()
+	botCreds := map[string]string{}
+	if tgToken, err := s.settingService.GetTgBotToken(); err == nil && tgToken != "" {
+		botCreds["telegram"] = tgToken
+	}
+	if dcToken, err := s.settingService.GetDiscordBotToken(); err == nil && dcToken != "" {
+		botCreds["discord"] = dcToken
+	}
+	plugin.SetBotTokens(botCreds)
+	if bp, err := s.settingService.GetBasePath(); err == nil {
+		scheme := "http"
+		if certFile != "" && keyFile != "" {
+			/* The panel listener is TLS with the operator's cert (usually
+			self-signed); plugins dial the loopback back to the panel with
+			verification off for that one connection. */
+			scheme = "https"
+		}
+		plugin.SetPanelURL(fmt.Sprintf("%s://127.0.0.1:%d%s", scheme, port, bp))
+	}
+	// LUCX-HOOK: stage 3d subscription seam — plugins granted "sub":
+	// ["after"] append links after the client entries of the raw /sub body.
+	sub.SubAfterHook = plugin.SubAfterInject
+
 	// Wire xray crash callback BEFORE startTask so it's ready
 	xray.OnCrash = func(err error) {
 		if s.bus != nil {
@@ -697,6 +759,12 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
 
 	// Wire email service to controller for test endpoint
 	controller.SetEmailService(emailService)
+
+	s.wechatService = wechat.NewService(s.settingService)
+	wechatSub := wechat.NewSubscriber(s.settingService, s.wechatService)
+	s.bus.Subscribe("wechat-notifier", wechatSub.HandleEvent)
+	controller.SetWechatService(s.wechatService)
+	controller.SetReloadWechatFunc(s.reloadWechatJobs)
 
 	// Register discord subscriber (always — it checks discordBotEnable at runtime)
 	s.discordService = discord.NewDiscordService(s.settingService)
@@ -724,16 +792,10 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
 			return
 		}
 		runtime, err := s.settingService.GetDiscordRunTime()
-		if err != nil || strings.TrimSpace(runtime) == "" {
-			runtime = "@daily"
-		}
-		entryID, err := s.cron.AddJob(runtime, job.NewDiscordNotifyJob(s.discordService))
 		if err != nil {
-			logger.Warningf("Reload Discord notify: failed to schedule runtime %q: %v", runtime, err)
-		} else {
-			s.discordNotifyEntryID = entryID
-			logger.Infof("Discord notify rescheduled, run at %s", runtime)
+			logger.Warningf("Discord notify: failed to load runtime: %v", err)
 		}
+		s.discordNotifyEntryID = scheduleSettingJob(s.cron, "Discord notify", runtime, "@daily", job.NewDiscordNotifyJob(s.discordService))
 
 		if s.discordGateway != nil && !s.discordGateway.IsRunning() {
 			_ = s.discordGateway.Start(s.ctx)
@@ -750,6 +812,19 @@ func (s *Server) start(restartXray bool, startTgBot bool) (err error) {
 		}
 		s.tgbotService.SendMsgToTgbotAdmins("✅ Test message from 3x-ui")
 		return nil
+	})
+
+	controller.SetTgBotCapsFunc(func() (controller.TgBotCapabilities, error) {
+		caps, err := s.tgbotService.Capabilities()
+		if err != nil {
+			return controller.TgBotCapabilities{}, err
+		}
+		return controller.TgBotCapabilities{
+			InlineEnabled: caps.InlineEnabled,
+			GroupPrivacy:  caps.GroupPrivacy,
+			Username:      caps.Username,
+			Running:       caps.Running,
+		}, nil
 	})
 
 	controller.SetReloadTgbotFunc(func() {
@@ -805,19 +880,41 @@ func (s *Server) StopPanelOnly() error {
 
 func (s *Server) stop(stopXray bool, stopTgBot bool) error {
 	s.cancel()
-	if stopXray {
-		_ = s.xrayService.StopXray()
-		mtproto.GetManager().StopAll()
-		// Inbound awgN only: its Start refuses a device that already exists, so a
-		// survivor holds the UDP port. An outbound awgo-N adopts itself instead.
-		awg.GetManager().StopAll()    // LUCX-HOOK: stop AWG sidecars
-		tunnel.GetManager().StopAll() // LUCX-HOOK: stop tunnel sidecars (NaiveProxy)
-		amneziawgnet.GetManager().StopAll()
-		tuic.GetManager().StopAll()
-		amneziawgnet.GetOutboundManager().StopAll()
+	var err1 error
+	var err2 error
+	if s.httpServer != nil {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err1 = s.httpServer.Shutdown(shutdownCtx)
+		shutdownCancel()
 	}
 	if s.cron != nil {
-		s.cron.Stop()
+		<-s.cron.Stop().Done()
+	}
+	if stopXray {
+		tuic.GetManager().StopAll()
+		if err := job.NewTuicJob().FlushStoppedTraffic(); err != nil {
+			logger.Warning("persist final TUIC traffic on shutdown failed:", err)
+			err2 = err
+		}
+		mtproto.GetManager().StopAll()
+		amneziawgnet.GetManager().StopAll()
+		job.NewAmneziaWGJob().FlushKernelTraffic()
+		amneziawgkern.GetManager().StopAll()
+		amneziawgnet.GetOutboundManager().StopAll()
+		// LUCX-HOOK: inbound awgN Start refuses a device that already exists.
+		awg.GetManager().StopAll()
+		kernelwg.GetManager().StopAll()
+		tunnel.GetManager().StopAll()
+		// END LUCX-HOOK
+	}
+	if stopXray {
+		if err := s.xrayService.StopXrayFrom(service.XrayOriginPanelShutdown); err != nil && !errors.Is(err, service.ErrXrayNotRunning) {
+			err2 = common.Combine(err2, err)
+		}
+	}
+	// Before the bus: its Telegram notifier may sit in a send only StopBot ends.
+	if stopTgBot && s.tgbotService.IsRunning() {
+		s.tgbotService.Stop()
 	}
 	if s.bus != nil {
 		s.bus.Stop()
@@ -828,9 +925,6 @@ func (s *Server) stop(stopXray bool, stopTgBot bool) error {
 	if stopXray {
 		service.StopTrafficWriter()
 	}
-	if stopTgBot && s.tgbotService.IsRunning() {
-		s.tgbotService.Stop()
-	}
 	if s.discordGateway != nil && s.discordGateway.IsRunning() {
 		s.discordGateway.Stop()
 	}
@@ -838,15 +932,11 @@ func (s *Server) stop(stopXray bool, stopTgBot bool) error {
 	if s.wsHub != nil {
 		s.wsHub.Stop()
 	}
-	var err1 error
-	var err2 error
-	if s.httpServer != nil {
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer shutdownCancel()
-		err1 = s.httpServer.Shutdown(shutdownCtx)
-	}
 	if s.listener != nil {
-		err2 = s.listener.Close()
+		// httpServer.Shutdown already closes the listener; ignore closed errors.
+		if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			err1 = common.Combine(err1, err)
+		}
 	}
 	return common.Combine(err1, err2)
 }
@@ -866,6 +956,41 @@ func (s *Server) GetWSHub() any {
 	return s.wsHub
 }
 
-func (s *Server) RestartXray() error {
-	return s.xrayService.RestartXray(true)
+func (s *Server) RestartXray(origin service.XrayOrigin) error {
+	return s.xrayService.RestartXrayFrom(true, origin)
+}
+
+// scheduleSettingJob schedules j on an admin-typed spec, running it on fallback
+// when the spec is empty or a legacy value that no longer parses.
+func scheduleSettingJob(c *cron.Cron, name, spec, fallback string, j cron.Job) cron.EntryID {
+	if strings.TrimSpace(spec) == "" {
+		logger.Warningf("%s: schedule is empty, using default %s", name, fallback)
+		spec = fallback
+	}
+	schedule, err := cronspec.Parse(spec)
+	if err != nil {
+		logger.Warningf("%s: %v; using default %s", name, err, fallback)
+		spec = fallback
+		if schedule, err = cronspec.Parse(fallback); err != nil {
+			logger.Errorf("%s: default schedule %q: %v", name, fallback, err)
+			return 0
+		}
+	}
+	logger.Infof("%s scheduled, run at %s", name, spec)
+	return c.Schedule(schedule, j)
+}
+
+// decoyProxy returns a reverse proxy to the configured decoy page, or nil.
+// LUCX-HOOK: panel decoy upstream (lucx.342)
+func decoyProxy(settings service.SettingService) *httputil.ReverseProxy {
+	upstream, err := settings.GetWebSiteUpstream()
+	upstream = strings.TrimSpace(upstream)
+	if err != nil || upstream == "" {
+		return nil
+	}
+	if _, _, err := net.SplitHostPort(upstream); err != nil {
+		logger.Warning("web: webSiteUpstream must be host:port:", upstream)
+		return nil
+	}
+	return httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: upstream})
 }

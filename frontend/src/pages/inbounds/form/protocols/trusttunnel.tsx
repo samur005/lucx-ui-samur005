@@ -51,6 +51,7 @@ export default function TrustTunnelFields() {
   const { t } = useTranslation();
   const { setValue } = useFormContext();
   const routeThroughXray = useWatch({ name: 'settings.routeThroughXray' }) as boolean | undefined;
+  const upstreamProtocol = useWatch({ name: 'settings.upstreamProtocol' }) as string | undefined;
   const { data: outboundTags } = useOutboundTags();
 
   const regeneratePrefix = () => {
@@ -124,6 +125,16 @@ export default function TrustTunnelFields() {
           ]}
         />
       </FormField>
+      {upstreamProtocol === 'http3' && (
+        <FormField
+          name={['settings', 'shareTcpWithQuic']}
+          label={t('pages.inbounds.form.trustTunnelShareTcpWithQuic')}
+          tooltip={t('pages.inbounds.form.trustTunnelShareTcpWithQuicHint')}
+          valueProp="checked"
+        >
+          <Switch />
+        </FormField>
+      )}
       <FormField
         name={['settings', 'clientDns']}
         label={t('pages.inbounds.form.trustTunnelClientDns')}
@@ -131,6 +142,29 @@ export default function TrustTunnelFields() {
       >
         <Input placeholder="1.1.1.1, tls://8.8.8.8" />
       </FormField>
+      {/* LUCX-HOOK: site for browsers + auth failure status (lucx.342) */}
+      <FormField
+        name={['settings', 'siteUpstream']}
+        label={t('pages.inbounds.form.trustTunnelSiteUpstream')}
+        tooltip={t('pages.inbounds.form.trustTunnelSiteUpstreamHint')}
+      >
+        <Input placeholder="127.0.0.1:8081" />
+      </FormField>
+      <FormField
+        name={['settings', 'authFailureStatus']}
+        label={t('pages.inbounds.form.trustTunnelAuthFailure')}
+        tooltip={t('pages.inbounds.form.trustTunnelAuthFailureHint')}
+      >
+        <Select
+          options={[
+            { value: 0, label: '407 Proxy Authentication Required' },
+            { value: 405, label: '405 Method Not Allowed' },
+            { value: 404, label: '404 Not Found' },
+            { value: 403, label: '403 Forbidden' },
+          ]}
+        />
+      </FormField>
+      {/* END LUCX-HOOK */}
       <FormField
         name={['settings', 'ipv6']}
         label={t('pages.inbounds.form.trustTunnelIpv6')}
@@ -167,7 +201,7 @@ export default function TrustTunnelFields() {
                   <Input readOnly placeholder="aabbccdd/ffffffff" />
                 </FormField>
                 <Button
-                  icon={<ReloadOutlined />}
+                  icon={<ReloadOutlined aria-hidden />}
                   onClick={regeneratePrefix}
                   style={{ marginTop: 30 }}
                   title={t('pages.inbounds.form.trustTunnelClientRandomPrefixRegen')}
@@ -175,6 +209,19 @@ export default function TrustTunnelFields() {
                   {t('pages.inbounds.form.trustTunnelClientRandomPrefixRegen')}
                 </Button>
               </Space.Compact>
+            ),
+          },
+          {
+            key: 'authkey',
+            label: t('pages.inbounds.form.trustTunnelAuthKey'),
+            children: (
+              <FormField
+                name={['settings', 'clientRandomAuthKey']}
+                label={t('pages.inbounds.form.trustTunnelAuthKeyField')}
+                tooltip={t('pages.inbounds.form.trustTunnelAuthKeyHint')}
+              >
+                <Input placeholder="openssl rand -hex 32" />
+              </FormField>
             ),
           },
         ]}

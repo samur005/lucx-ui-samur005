@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/tls"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 	"github.com/mhsanaei/3x-ui/v3/internal/lucx"
 	"github.com/mhsanaei/3x-ui/v3/internal/lucx/tunnel"
+	"github.com/mhsanaei/3x-ui/v3/internal/util/clientwarp"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/netproxy"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/random"
@@ -37,7 +39,8 @@ import (
 var xrayTemplateConfig string
 
 const (
-	DefaultSubClashUserAgentRegex     = `(?i)(clash|mihomo)`
+	DefaultSubClashUserAgentRegex     = `(?i)(clash|mihomo|rabbit-hole)`
+	DefaultExternalSubUserAgent       = "v2rayNG/1.8.5"
 	DefaultSubJsonUserAgentRegex      = ``
 	DefaultRemarkTemplate             = "{{INBOUND}}-{{EMAIL}}|📊{{TRAFFIC_LEFT}}|⏳{{DAYS_LEFT}}D"
 	DefaultSubExpiredTemplate         = "⛔ {{EMAIL}} | Expired: {{EXPIRE_DATE}}"
@@ -47,7 +50,7 @@ const (
 )
 
 func init() {
-	// LUCX-HOOK: stock Xray geodata auto-update (Loyalsoldier + IR + RU + ROSCOM)
+	// LUCX-HOOK: stock Xray geodata auto-update (Loyalsoldier + IR + RU + ROSCOM + GA)
 	if patched, changed, err := lucx.ApplyGeodata(xrayTemplateConfig); err == nil && changed {
 		xrayTemplateConfig = patched
 		defaultValueMap["xrayTemplateConfig"] = patched
@@ -63,122 +66,182 @@ const (
 )
 
 var defaultValueMap = map[string]string{
-	"xrayTemplateConfig": xrayTemplateConfig,
-	"webListen":          "",
-	"webDomain":          "",
-	"webPort":            "2053",
-	"webCertFile":        "",
-	"webKeyFile":         "",
-	"secret":             random.Seq(32),
-	"panelGuid":          uuid.NewString(),
-	"apiToken":           "",
+	"networkTrafficMode":      "legacy",
+	"networkTrafficInterface": "",
+	"xrayTemplateConfig":      xrayTemplateConfig,
+	"webListen":               "",
+	"webDomain":               "",
+	"webPort":                 "2053",
+	"webCertFile":             "",
+	"webKeyFile":              "",
+	"secret":                  random.Seq(32),
+	"panelGuid":               uuid.NewString(),
+	"apiToken":                "",
 	// Node mTLS material (opt-in). All default empty: the CA + master client
 	// cert are minted lazily on first use, and the node-side trust CA is pasted
 	// in by the operator. Kept out of entity.AllSetting so private keys never
 	// reach the settings UI/export.
-	"nodeMtlsCaCertPem":           "",
-	"nodeMtlsCaKeyPem":            "",
-	"nodeMtlsClientCertPem":       "",
-	"nodeMtlsClientKeyPem":        "",
-	"nodeMtlsClientCertSha256":    "",
-	"nodeMtlsClientCAPem":         "",
-	"webBasePath":                 normalizeBasePath(getEnv("XUI_INIT_WEB_BASE_PATH", "/")),
-	"webFavicon":                  "",  // LUCX-HOOK: panel tab icon (emoji or base64)
-	"logRetentionDays":            "0", // LUCX-HOOK: auto-delete logs older than N days (0 = off)
-	"sessionMaxAge":               "360",
-	"trustedProxyCIDRs":           DefaultTrustedProxyCIDRs,
-	"realityScanCandidates":       DefaultRealityScanCandidatesCSV,
-	"ipLimitAllowlist":            "",
-	"pageSize":                    "25",
-	"expireDiff":                  "0",
-	"trafficDiff":                 "0",
-	"remarkTemplate":              DefaultRemarkTemplate,
-	"subShowIdentityOnAllLinks":   "false",
-	"subInfoNodeEnable":           "false",
-	"subCalendarExpireInclusive":  "false",
-	"subExpiredTemplate":          DefaultSubExpiredTemplate,
-	"subTrafficDepletedTemplate":  DefaultSubTrafficDepletedTemplate,
-	"timeLocation":                "Local",
-	"tgBotEnable":                 "false",
-	"tgBotToken":                  "",
-	"tgBotProxy":                  "",
-	"tgBotAPIServer":              "",
-	"tgBotChatId":                 "",
-	"tgRunTime":                   "@daily",
-	"tgBotBackup":                 "false",
-	"tgCpu":                       "80",
-	"tgMemory":                    "80",
-	"tgLang":                      "en-US",
-	"twoFactorEnable":             "false",
-	"twoFactorToken":              "",
-	"happLinkEnable":              "false",
-	"subEnable":                   "true",
-	"subJsonEnable":               "false",
-	"subJsonAutoDetect":           "false",
-	"subJsonAlwaysArray":          "false",
-	"subJsonUserAgentRegex":       "",
-	"subClashAutoDetect":          "false",
-	"subClashUserAgentRegex":      "",
-	"subTitle":                    "",
-	"subSupportUrl":               "",
-	"subProfileMode":              SubProfileModeNone,
-	"subProfileUrl":               "",
-	"subAnnounce":                 "",
-	"subEnableRouting":            "false",
-	"subRoutingRules":             "",
-	"subRoutingSource":            "custom", // LUCX-HOOK: RoscomVPN Happ profiles; custom = free-text rules
-	"subHideSettings":             "false",
-	"subHappAutoDetect":           "false",
-	"subHappProviderId":           "",
-	"subHappNewUrl":               "",
-	"subHappFallbackUrl":          "",
-	"subHappSubInfoColor":         "blue",
-	"subHappSubInfoText":          "",
-	"subHappSubInfoButtonText":    "",
-	"subHappSubInfoButtonLink":    "",
-	"subHappSubExpire":            "false",
-	"subHappSubExpireButtonLink":  "",
-	"subHappNotificationExpire":   "false",
-	"subHappNoLimit":              "false",
-	"subHappAlwaysHwid":           "false",
-	"subHappTunMode":              "",
-	"subHappTunType":              "",
-	"subHappExcludeRoutes":        "",
-	"subHappExcludeApns":          "false",
-	"subHappColorProfile":         "",
-	"subHappPingType":             "",
-	"subHappAutoConnect":          "false",
-	"subHappAutoConnectType":      "lowestdelay",
-	"subHappPerAppMode":           "off",
-	"subHappPerAppList":           "",
-	"subHappLocalProxyAuth":       "auto",
-	"subIncyEnableRouting":        "false",
-	"subIncyRoutingRules":         "",
-	"subListen":                   "",
-	"subPort":                     "2096",
-	"subPath":                     "/sub/",
-	"subDomain":                   "",
-	"subCertFile":                 "",
-	"subKeyFile":                  "",
-	"subUpdates":                  "12",
-	"subEncrypt":                  "true",
-	"subURI":                      "",
-	"subJsonPath":                 "/json/",
-	"subJsonURI":                  "",
-	"subClashEnable":              "false",
-	"subClashPath":                "/clash/",
-	"subClashURI":                 "",
-	"subClashEnableRouting":       "false",
-	"subClashRules":               "",
-	"subAwgEnable":                "true",
-	"subAwgPath":                  "/awg/",
-	"subAwgURI":                   "",
+	"nodeMtlsCaCertPem":        "",
+	"nodeMtlsCaKeyPem":         "",
+	"nodeMtlsClientCertPem":    "",
+	"nodeMtlsClientKeyPem":     "",
+	"nodeMtlsClientCertSha256": "",
+	"nodeMtlsClientCAPem":      "",
+	"webBasePath":              normalizeBasePath(getEnv("XUI_INIT_WEB_BASE_PATH", "/")),
+	// LUCX-HOOK: optional panel tab favicon (emoji or image data URI / base64)
+	"webFavicon": "",
+	// LUCX-HOOK: auto-delete log files older than N days (0 = disabled)
+	"logRetentionDays": "0",
+	// END LUCX-HOOK
+	"sessionMaxAge":              "360",
+	"publicIpRefreshMinutes":     "5",
+	"publicIpv6Detect":           "true",
+	"publicIpv4Override":         "",
+	"publicIpv6Override":         "",
+	"trustedProxyCIDRs":          DefaultTrustedProxyCIDRs,
+	"realityScanCandidates":      DefaultRealityScanCandidatesCSV,
+	"realityWatch":               "{}",
+	"ipLimitAllowlist":           "",
+	"pageSize":                   "25",
+	"expireDiff":                 "0",
+	"trafficDiff":                "0",
+	"remarkTemplate":             DefaultRemarkTemplate,
+	"subShowIdentityOnAllLinks":  "false",
+	"subInfoNodeEnable":          "false",
+	"subHwidRejectWithConfig":    "false",
+	"mcpEnable":                  "false",
+	"subHostSortMode":            "inbound-first",
+	"subCalendarExpireInclusive": "false",
+	"subExpiredTemplate":         DefaultSubExpiredTemplate,
+	"subTrafficDepletedTemplate": DefaultSubTrafficDepletedTemplate,
+	"timeLocation":               "Local",
+	"tgBotEnable":                "false",
+	"tgBotToken":                 "",
+	"tgBotProxy":                 "",
+	"tgBotAPIServer":             "",
+	"tgBotChatId":                "",
+	"tgRunTime":                  "@daily",
+	"tgBotBackup":                "false",
+	"tgCpu":                      "80",
+	"tgMemory":                   "80",
+	"tgLang":                     "en-US",
+	"wechatEnable":               "false",
+	"wechatMode":                 "wecom",
+	"wechatWebhookURL":           "",
+	"wechatToken":                "",
+	"wechatLang":                 "en-US",
+	"wechatReportEnable":         "false",
+	"wechatRunTime":              "@daily",
+	"wechatEnabledEvents":        "login.attempt,cpu.high",
+	"wechatCpu":                  "80",
+	"wechatMemory":               "80",
+	"twoFactorEnable":            "false",
+	"twoFactorToken":             "",
+	"happLinkEnable":             "false",
+	"subEnable":                  "true",
+	"subJsonEnable":              "false",
+	"subJsonAutoDetect":          "false",
+	"subJsonAlwaysArray":         "false",
+	"subJsonUserAgentRegex":      "",
+	"subClashAutoDetect":         "false",
+	"subClashUserAgentRegex":     "",
+	"subTitle":                   "",
+	"subSupportUrl":              "",
+	"subProfileMode":             SubProfileModeNone,
+	"subProfileUrl":              "",
+	"subAnnounce":                "",
+	"subEnableRouting":           "false",
+	"subRoutingRules":            "",
+	"subRoutingSource":           "custom", // LUCX-HOOK: RoscomVPN Happ profiles; custom = free-text rules
+	"subHideSettings":            "false",
+	"subHappAutoDetect":          "false",
+	"subHappProviderId":          "",
+	"subHappNewUrl":              "",
+	"subHappFallbackUrl":         "",
+	"subHappSubInfoColor":        "blue",
+	"subHappSubInfoText":         "",
+	"subHappSubInfoButtonText":   "",
+	"subHappSubInfoButtonLink":   "",
+	"subHappSubExpire":           "false",
+	"subHappSubExpireButtonLink": "",
+	"subHappNotificationExpire":  "false",
+	"subHappNoLimit":             "false",
+	"subHappAlwaysHwid":          "false",
+	"subHappTunMode":             "",
+	"subHappTunType":             "",
+	"subHappExcludeRoutes":       "",
+	"subHappExcludeApns":         "false",
+	"subHappColorProfile":        "",
+	"subHappPingType":            "",
+	"subHappAutoConnect":         "false",
+	"subHappAutoConnectType":     "lowestdelay",
+	"subHappPerAppMode":          "off",
+	"subHappPerAppList":          "",
+	"subHappLocalProxyAuth":      "auto",
+	"subIncyEnableRouting":       "false",
+	"subIncyRoutingRules":        "",
+	"subIncyAppAutoDetect":       "false",
+	"subIncyProfileDescription":  "",
+	"subIncySortOrder":           "",
+	"subIncySupportEmail":        "",
+	"subIncyAnnounceUrl":         "",
+	"subIncyPremiumUrl":          "",
+	"subIncyBannerText":          "",
+	"subIncyBannerButtonText":    "",
+	"subIncyBannerButtonUrl":     "",
+	"subIncyBannerBgColor":       "",
+	"subIncyBannerButtonColor":   "",
+	"subIncyHideUrl":             "",
+	"subIncyHideCheck":           "",
+	"subIncyNoLimitEnabled":      "",
+	"subIncyPerAppEnable":        "",
+	"subIncyPerAppMode":          "",
+	"subIncyPerAppList":          "",
+	"subIncyFragmentationEnable": "",
+	"subIncyFragmentLength":      "",
+	"subIncyFragmentInterval":    "",
+	"subIncyFragmentPackets":     "",
+	"subIncyNoisesEnable":        "",
+	"subIncyNoisesType":          "",
+	"subIncyNoisesPacket":        "",
+	"subIncyNoisesDelay":         "",
+	"subIncyResolveEnable":       "",
+	"subIncyResolveDnsDomain":    "",
+	"subIncyResolveDnsIp":        "",
+	"subListen":                  "",
+	"subPort":                    "2096",
+	"subPath":                    "/sub/",
+	"subDomain":                  "",
+	"subSiteUpstream":            "", // LUCX-HOOK: decoy site of the subscription server (lucx.342)
+	"webSiteUpstream":            "", // LUCX-HOOK: decoy page of the panel (lucx.342)
+	"subCertFile":                "",
+	"subKeyFile":                 "",
+	"externalSubUserAgent":       DefaultExternalSubUserAgent,
+	"subUpdates":                 "12",
+	"subRateLimitEnable":         "false",
+	"subRateLimit":               "60",
+	"subEncrypt":                 "true",
+	"subURI":                     "",
+	"subJsonPath":                "/json/",
+	"subJsonURI":                 "",
+	"subClashEnable":             "false",
+	"subClashPath":               "/clash/",
+	"subClashURI":                "",
+	"subClashEnableRouting":      "false",
+	"subClashRules":              "",
+	// LUCX-HOOK: AmneziaWG conf / vpn:// subscription endpoint
+	"subAwgEnable": "true",
+	"subAwgPath":   "/awg/",
+	"subAwgURI":    "",
+	// END LUCX-HOOK
+	"subClashRemoteDNS":           "false",
 	"subJsonMux":                  "",
 	"subJsonRules":                "",
 	"subJsonRoutingRules":         "",
 	"subJsonDns":                  "",
 	"subJsonFinalMask":            "",
 	"subJsonObservatory":          "",
+	"subJsonClientWarp":           "", // LUCX-HOOK: client-side WARP in the JSON sub (lucx.342)
 	"subThemeDir":                 "",
 	"datepicker":                  "gregorian",
 	"warp":                        "",
@@ -187,10 +250,17 @@ var defaultValueMap = map[string]string{
 	"pia":                         "",
 	"externalTrafficInformEnable": "false",
 	"externalTrafficInformURI":    "",
-	"restartXrayOnClientDisable":  "true",
-	"xrayOutboundTestUrl":         "https://www.google.com/generate_204",
-	"panelOutbound":               "",
-	"devChannelEnable":            "false",
+
+	externalTrafficInformIntervalKey: "5",
+
+	"restartXrayOnClientDisable": "true",
+
+	restartOnDepletedKey: "",
+	nodeFetchTimeoutKey:  "4",
+
+	"xrayOutboundTestUrl": "https://www.google.com/generate_204",
+	"panelOutbound":       "",
+	"devChannelEnable":    "false",
 
 	// LDAP defaults
 	"ldapEnable":             "false",
@@ -223,6 +293,8 @@ var defaultValueMap = map[string]string{
 
 	// Consecutive failed observatory probes before an outbound.down event fires
 	"outboundDownThreshold": "3",
+
+	"nodeDownThreshold": "1",
 
 	// Email (SMTP) notifications
 	"smtpEnable":         "false",
@@ -275,7 +347,8 @@ func (s *SettingService) GetAllSetting() (*entity.AllSetting, error) {
 		var found bool
 		var field reflect.StructField
 		for _, f := range fields {
-			if f.Tag.Get("json") == key {
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if name == key {
 				field = f
 				found = true
 				break
@@ -299,6 +372,14 @@ func (s *SettingService) GetAllSetting() (*entity.AllSetting, error) {
 			fieldV.SetString(value)
 		case bool:
 			fieldV.SetBool(effectiveSettingValue(key, value) == "true")
+		case *bool:
+			if value != "" {
+				flag, err := strconv.ParseBool(value)
+				if err != nil {
+					return err
+				}
+				fieldV.Set(reflect.ValueOf(&flag))
+			}
 		default:
 			return common.NewErrorf("unknown field %v type %v", key, t)
 		}
@@ -329,6 +410,9 @@ func (s *SettingService) GetAllSetting() (*entity.AllSetting, error) {
 		allSetting.SubProfileMode = ""
 	}
 	allSetting.SubProfileMode = effectiveSubProfileMode(allSetting.SubProfileMode, allSetting.SubProfileUrl)
+	if allSetting.RestartOnClientDepleted == nil {
+		allSetting.RestartOnClientDepleted = new(allSetting.RestartXrayOnClientDisable)
+	}
 	return allSetting, nil
 }
 
@@ -345,6 +429,8 @@ func (s *SettingService) GetAllSettingView() (*entity.AllSettingView, error) {
 	view.HasNordSecret = secretConfigured(mustString(s.GetNord()))
 	view.HasSmtpPassword = secretConfigured(allSetting.SmtpPassword)
 	view.HasDiscordBotToken = secretConfigured(allSetting.DiscordBotToken)
+	view.HasWechatWebhookURL = secretConfigured(allSetting.WechatWebhookURL)
+	view.HasWechatToken = secretConfigured(allSetting.WechatToken)
 	var apiTokenCount int64
 	if err := database.GetDB().Model(model.ApiToken{}).Where("enabled = ?", true).Count(&apiTokenCount).Error; err == nil {
 		view.HasApiToken = apiTokenCount > 0
@@ -354,6 +440,8 @@ func (s *SettingService) GetAllSettingView() (*entity.AllSettingView, error) {
 	view.LdapPassword = ""
 	view.SmtpPassword = ""
 	view.DiscordBotToken = ""
+	view.WechatWebhookURL = ""
+	view.WechatToken = ""
 	return view, nil
 }
 
@@ -512,6 +600,9 @@ func (s *SettingService) GetListen() (string, error) {
 }
 
 func (s *SettingService) SetListen(ip string) error {
+	if err := s.checkListenerSetting("webListen", ip); err != nil {
+		return err
+	}
 	return s.setString("webListen", ip)
 }
 
@@ -696,7 +787,19 @@ func (s *SettingService) GetPort() (int, error) {
 	return s.getInt("webPort")
 }
 
+// GetListenPort returns the port the panel actually listens on: a valid
+// XUI_PORT overrides the stored webPort.
+func (s *SettingService) GetListenPort() (int, error) {
+	if port, configured, err := config.GetPortOverride(); configured && err == nil {
+		return port, nil
+	}
+	return s.GetPort()
+}
+
 func (s *SettingService) SetPort(port int) error {
+	if err := s.checkListenerSetting("webPort", strconv.Itoa(port)); err != nil {
+		return err
+	}
 	return s.setInt("webPort", port)
 }
 
@@ -706,6 +809,18 @@ func (s *SettingService) SetCertFile(webCertFile string) error {
 
 func (s *SettingService) GetCertFile() (string, error) {
 	return s.getString("webCertFile")
+}
+
+// DirectHTTPSConfigured reports whether the next panel start serves TLS itself:
+// the stored certificate and key must both be set and load as a pair.
+func (s *SettingService) DirectHTTPSConfigured() bool {
+	certFile, certErr := s.GetCertFile()
+	keyFile, keyErr := s.GetKeyFile()
+	if certErr != nil || keyErr != nil || certFile == "" || keyFile == "" {
+		return false
+	}
+	_, err := tls.LoadX509KeyPair(certFile, keyFile)
+	return err == nil
 }
 
 func (s *SettingService) SetKeyFile(webKeyFile string) error {
@@ -722,6 +837,22 @@ func (s *SettingService) GetExpireDiff() (int, error) {
 
 func (s *SettingService) GetTrafficDiff() (int, error) {
 	return s.getInt("trafficDiff")
+}
+
+func (s *SettingService) GetPublicIpRefreshMinutes() (int, error) {
+	return s.getInt("publicIpRefreshMinutes")
+}
+
+func (s *SettingService) GetPublicIpv6Detect() (bool, error) {
+	return s.getBool("publicIpv6Detect")
+}
+
+func (s *SettingService) GetPublicIpv4Override() (string, error) {
+	return s.getString("publicIpv4Override")
+}
+
+func (s *SettingService) GetPublicIpv6Override() (string, error) {
+	return s.getString("publicIpv6Override")
 }
 
 func (s *SettingService) GetSessionMaxAge() (int, error) {
@@ -752,6 +883,18 @@ func (s *SettingService) GetSubShowIdentityOnAllLinks() (bool, error) {
 
 func (s *SettingService) GetSubInfoNodeEnable() (bool, error) {
 	return s.getBool("subInfoNodeEnable")
+}
+
+func (s *SettingService) GetSubHwidRejectWithConfig() (bool, error) {
+	return s.getBool("subHwidRejectWithConfig")
+}
+
+func (s *SettingService) GetMcpEnable() (bool, error) {
+	return s.getBool("mcpEnable")
+}
+
+func (s *SettingService) GetSubHostSortMode() (string, error) {
+	return s.getString("subHostSortMode")
 }
 
 func (s *SettingService) GetSubCalendarExpireInclusive() (bool, error) {
@@ -841,6 +984,10 @@ func (s *SettingService) GetTimeLocation() (*time.Location, error) {
 	if err != nil {
 		return nil, err
 	}
+	return loadSettingTimeLocation(l), nil
+}
+
+func loadSettingTimeLocation(l string) *time.Location {
 	location, err := time.LoadLocation(l)
 	if err != nil {
 		defaultLocation := defaultValueMap["timeLocation"]
@@ -848,11 +995,10 @@ func (s *SettingService) GetTimeLocation() (*time.Location, error) {
 		location, err = time.LoadLocation(defaultLocation)
 		if err != nil {
 			logger.Errorf("failed to load default location, using UTC: %v", err)
-			return time.UTC, nil
+			return time.UTC
 		}
-		return location, nil
 	}
-	return location, nil
+	return location
 }
 
 func (s *SettingService) GetSubEnable() (bool, error) {
@@ -1057,6 +1203,118 @@ func (s *SettingService) GetSubIncyRoutingRules() (string, error) {
 	return s.getString("subIncyRoutingRules")
 }
 
+func (s *SettingService) GetSubIncyAppAutoDetect() (bool, error) {
+	return s.getBool("subIncyAppAutoDetect")
+}
+
+func (s *SettingService) GetSubIncyProfileDescription() (string, error) {
+	return s.getString("subIncyProfileDescription")
+}
+
+func (s *SettingService) GetSubIncySortOrder() (string, error) {
+	return s.getString("subIncySortOrder")
+}
+
+func (s *SettingService) GetSubIncySupportEmail() (string, error) {
+	return s.getString("subIncySupportEmail")
+}
+
+func (s *SettingService) GetSubIncyAnnounceUrl() (string, error) {
+	return s.getString("subIncyAnnounceUrl")
+}
+
+func (s *SettingService) GetSubIncyPremiumUrl() (string, error) {
+	return s.getString("subIncyPremiumUrl")
+}
+
+func (s *SettingService) GetSubIncyBannerText() (string, error) {
+	return s.getString("subIncyBannerText")
+}
+
+func (s *SettingService) GetSubIncyBannerButtonText() (string, error) {
+	return s.getString("subIncyBannerButtonText")
+}
+
+func (s *SettingService) GetSubIncyBannerButtonUrl() (string, error) {
+	return s.getString("subIncyBannerButtonUrl")
+}
+
+func (s *SettingService) GetSubIncyBannerBgColor() (string, error) {
+	return s.getString("subIncyBannerBgColor")
+}
+
+func (s *SettingService) GetSubIncyBannerButtonColor() (string, error) {
+	return s.getString("subIncyBannerButtonColor")
+}
+
+func (s *SettingService) GetSubIncyHideUrl() (string, error) {
+	return s.getString("subIncyHideUrl")
+}
+
+func (s *SettingService) GetSubIncyHideCheck() (string, error) {
+	return s.getString("subIncyHideCheck")
+}
+
+func (s *SettingService) GetSubIncyNoLimitEnabled() (string, error) {
+	return s.getString("subIncyNoLimitEnabled")
+}
+
+func (s *SettingService) GetSubIncyPerAppEnable() (string, error) {
+	return s.getString("subIncyPerAppEnable")
+}
+
+func (s *SettingService) GetSubIncyPerAppMode() (string, error) {
+	return s.getString("subIncyPerAppMode")
+}
+
+func (s *SettingService) GetSubIncyPerAppList() (string, error) {
+	return s.getString("subIncyPerAppList")
+}
+
+func (s *SettingService) GetSubIncyFragmentationEnable() (string, error) {
+	return s.getString("subIncyFragmentationEnable")
+}
+
+func (s *SettingService) GetSubIncyFragmentLength() (string, error) {
+	return s.getString("subIncyFragmentLength")
+}
+
+func (s *SettingService) GetSubIncyFragmentInterval() (string, error) {
+	return s.getString("subIncyFragmentInterval")
+}
+
+func (s *SettingService) GetSubIncyFragmentPackets() (string, error) {
+	return s.getString("subIncyFragmentPackets")
+}
+
+func (s *SettingService) GetSubIncyNoisesEnable() (string, error) {
+	return s.getString("subIncyNoisesEnable")
+}
+
+func (s *SettingService) GetSubIncyNoisesType() (string, error) {
+	return s.getString("subIncyNoisesType")
+}
+
+func (s *SettingService) GetSubIncyNoisesPacket() (string, error) {
+	return s.getString("subIncyNoisesPacket")
+}
+
+func (s *SettingService) GetSubIncyNoisesDelay() (string, error) {
+	return s.getString("subIncyNoisesDelay")
+}
+
+func (s *SettingService) GetSubIncyResolveEnable() (string, error) {
+	return s.getString("subIncyResolveEnable")
+}
+
+func (s *SettingService) GetSubIncyResolveDnsDomain() (string, error) {
+	return s.getString("subIncyResolveDnsDomain")
+}
+
+func (s *SettingService) GetSubIncyResolveDnsIp() (string, error) {
+	return s.getString("subIncyResolveDnsIp")
+}
+
 func (s *SettingService) GetSubListen() (string, error) {
 	return s.getString("subListen")
 }
@@ -1077,6 +1335,21 @@ func (s *SettingService) GetSubDomain() (string, error) {
 	return s.getString("subDomain")
 }
 
+// LUCX-HOOK: decoy upstream settings (lucx.342)
+// GetWebSiteUpstream is a plain-HTTP decoy (host:port) the panel serves for
+// every URL outside its base path instead of a bare 404, so a scanner that
+// finds the panel port sees an ordinary page. Empty = stock behaviour.
+func (s *SettingService) GetWebSiteUpstream() (string, error) {
+	return s.getString("webSiteUpstream")
+}
+
+// GetSubSiteUpstream is a plain-HTTP site (host:port) the subscription server
+// shows for every request that is not a subscription (wrong host, unknown
+// path) instead of a bare 403/404. Empty = stock behaviour.
+func (s *SettingService) GetSubSiteUpstream() (string, error) {
+	return s.getString("subSiteUpstream")
+}
+
 func (s *SettingService) SetSubCertFile(subCertFile string) error {
 	return s.setString("subCertFile", subCertFile)
 }
@@ -1095,6 +1368,25 @@ func (s *SettingService) GetSubKeyFile() (string, error) {
 
 func (s *SettingService) GetSubUpdates() (string, error) {
 	return s.getString("subUpdates")
+}
+
+func (s *SettingService) GetSubRateLimitEnable() (bool, error) {
+	return s.getBool("subRateLimitEnable")
+}
+
+func (s *SettingService) GetSubRateLimit() (int, error) {
+	return s.getInt("subRateLimit")
+}
+
+func (s *SettingService) GetExternalSubUserAgent() (string, error) {
+	value, err := s.getString("externalSubUserAgent")
+	if err != nil {
+		return DefaultExternalSubUserAgent, err
+	}
+	if value = strings.TrimSpace(value); value == "" {
+		return DefaultExternalSubUserAgent, nil
+	}
+	return value, nil
 }
 
 func (s *SettingService) GetSubEncrypt() (bool, error) {
@@ -1148,6 +1440,10 @@ func (s *SettingService) GetSubAwgURI() (string, error) {
 
 // END LUCX-HOOK
 
+func (s *SettingService) GetSubClashRemoteDNS() (bool, error) {
+	return s.getBool("subClashRemoteDNS")
+}
+
 func (s *SettingService) GetSubJsonMux() (string, error) {
 	return s.getString("subJsonMux")
 }
@@ -1170,6 +1466,11 @@ func (s *SettingService) GetSubJsonFinalMask() (string, error) {
 
 func (s *SettingService) GetSubJsonObservatory() (string, error) {
 	return s.getString("subJsonObservatory")
+}
+
+// LUCX-HOOK: subJsonClientWarp getter + save-time validation (lucx.342)
+func (s *SettingService) GetSubJsonClientWarp() (string, error) {
+	return s.getString("subJsonClientWarp")
 }
 
 func (s *SettingService) GetSubThemeDir() (string, error) {
@@ -1543,17 +1844,44 @@ func (s *SettingService) SetOutboundDownThreshold(value int) error {
 	return s.setInt("outboundDownThreshold", value)
 }
 
+func (s *SettingService) GetNodeDownThreshold() (int, error) {
+	return s.getInt("nodeDownThreshold")
+}
+
+func (s *SettingService) SetNodeDownThreshold(value int) error {
+	return s.setInt("nodeDownThreshold", value)
+}
+
 // SecretClears marks redacted secrets the user explicitly emptied. Without a
 // flag, a blank submitted secret means "unchanged" (the field is always served
 // blank to the browser) and the stored value is preserved.
 type SecretClears struct {
-	TgBotToken      bool
-	LdapPassword    bool
-	SmtpPassword    bool
-	DiscordBotToken bool
+	TgBotToken       bool
+	LdapPassword     bool
+	SmtpPassword     bool
+	DiscordBotToken  bool
+	WechatWebhookURL bool
+	WechatToken      bool
 }
 
 func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears SecretClears) error {
+	preserveTrafficSelection := allSetting.NetworkTrafficMode == ""
+	if seconds := allSetting.TrafficInformInterval; seconds != 0 && !validExternalTrafficInformInterval(seconds) {
+		return errors.New("external traffic inform interval must be between 5 and 3600 seconds")
+	}
+	if seconds := allSetting.NodeTrafficFetchTimeout; seconds != 0 && (seconds < 1 || seconds > 30) {
+		return errors.New("node traffic fetch timeout must be between 1 and 30 seconds")
+	}
+	if err := validateNetworkTrafficSettings(allSetting); err != nil {
+		return err
+	}
+	switch allSetting.SubHostSortMode {
+	case "":
+		allSetting.SubHostSortMode = "inbound-first"
+	case "inbound-first", "hosts-first":
+	default:
+		return errors.New("subscription host sort mode must be inbound-first or hosts-first")
+	}
 	switch allSetting.SubProfileMode {
 	case "", SubProfileModeNone, SubProfileModeBuiltin, SubProfileModeCustom:
 		allSetting.SubProfileMode = effectiveSubProfileMode(allSetting.SubProfileMode, allSetting.SubProfileUrl)
@@ -1561,6 +1889,15 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 		return errors.New("subscription profile mode must be none, builtin, or custom")
 	}
 	if err := s.preserveRedactedSecrets(allSetting, clears); err != nil {
+		return err
+	}
+	if allSetting.TwoFactorEnable {
+		if !totp.ValidSecret(allSetting.TwoFactorToken) {
+			return errors.New("two-factor secret must be a non-empty base32 key")
+		}
+		allSetting.TwoFactorToken = totp.NormalizeSecret(allSetting.TwoFactorToken)
+	}
+	if err := validateWechatSettings(allSetting); err != nil {
 		return err
 	}
 	if err := validateSettingsURLs(allSetting); err != nil {
@@ -1572,7 +1909,20 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 	if err := validateSubJsonDnsSetting(allSetting); err != nil {
 		return err
 	}
+	if err := validateSubJsonClientWarpSetting(allSetting); err != nil {
+		return err
+	}
+	if err := validateFinalMaskJSONSalamander(allSetting.SubJsonFinalMask); err != nil {
+		return err
+	}
 	if err := allSetting.CheckValid(); err != nil {
+		return err
+	}
+	listeners, err := allSettingListeners(allSetting)
+	if err != nil {
+		return err
+	}
+	if err := checkPanelListenersFree(database.GetDB(), listeners); err != nil {
 		return err
 	}
 
@@ -1587,12 +1937,35 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 			return err
 		}
 		byKey := make(map[string]*model.Setting, len(existing))
+		currentTraffic := networkTrafficConfig{}
 		for _, st := range existing {
 			byKey[st.Key] = st
+			switch st.Key {
+			case "networkTrafficMode":
+				currentTraffic.mode = st.Value
+			case "networkTrafficInterface":
+				currentTraffic.iface = st.Value
+			}
+		}
+		if err := validateNetworkTrafficInterfaceChange(allSetting, currentTraffic); err != nil {
+			return err
 		}
 		for _, field := range fields {
-			key := field.Tag.Get("json")
+			key, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			// Older clients omit this pair; skipping its writes also preserves
+			// explicit selections committed concurrently with an unrelated save.
+			if preserveTrafficSelection && (key == "networkTrafficMode" || key == "networkTrafficInterface") {
+				continue
+			}
+			if (key == externalTrafficInformIntervalKey && allSetting.TrafficInformInterval == 0) ||
+				(key == restartOnDepletedKey && allSetting.RestartOnClientDepleted == nil) ||
+				(key == nodeFetchTimeoutKey && allSetting.NodeTrafficFetchTimeout == 0) {
+				continue
+			}
 			fieldV := v.FieldByName(field.Name)
+			if key == restartOnDepletedKey {
+				fieldV = fieldV.Elem()
+			}
 			value := fmt.Sprint(fieldV.Interface())
 			if st, ok := byKey[key]; ok {
 				if st.Value == value {
@@ -1690,17 +2063,32 @@ func (s *SettingService) preserveRedactedSecrets(allSetting *entity.AllSetting, 
 		}
 		allSetting.DiscordBotToken = value
 	}
+	if !clears.WechatWebhookURL && strings.TrimSpace(allSetting.WechatWebhookURL) == "" {
+		value, err := s.GetWechatWebhookURL()
+		if err != nil {
+			return err
+		}
+		allSetting.WechatWebhookURL = value
+	}
+	if !clears.WechatToken && strings.TrimSpace(allSetting.WechatToken) == "" {
+		value, err := s.GetWechatToken()
+		if err != nil {
+			return err
+		}
+		allSetting.WechatToken = value
+	}
 	return nil
 }
 
 func validateSettingsURLs(allSetting *entity.AllSetting) error {
-	if allSetting.ExternalTrafficInformURI != "" {
-		u, err := SanitizeHTTPURL(allSetting.ExternalTrafficInformURI)
-		if err != nil {
-			return common.NewError("external traffic inform URI is invalid:", err)
-		}
-		allSetting.ExternalTrafficInformURI = u
+	informURI, err := SanitizeHTTPURL(allSetting.ExternalTrafficInformURI)
+	if err != nil {
+		return common.NewError("external traffic inform URI is invalid:", err)
 	}
+	if allSetting.ExternalTrafficInformEnable && informURI == "" {
+		return errors.New("external traffic inform URI is required when enabled")
+	}
+	allSetting.ExternalTrafficInformURI = informURI
 	if allSetting.TgBotAPIServer != "" {
 		u, err := SanitizeHTTPURL(allSetting.TgBotAPIServer)
 		if err != nil {
@@ -1719,6 +2107,10 @@ func validateSettingsURLs(allSetting *entity.AllSetting) error {
 		&allSetting.SubHappFallbackUrl,
 		&allSetting.SubHappSubInfoButtonLink,
 		&allSetting.SubHappSubExpireButtonLink,
+		&allSetting.SubIncyAnnounceUrl,
+		&allSetting.SubIncyPremiumUrl,
+		&allSetting.SubIncyBannerButtonUrl,
+		&allSetting.SubIncyResolveDnsDomain,
 	} {
 		if strings.TrimSpace(*ptr) != "" {
 			*ptr = common.EnsureURLScheme(strings.TrimSpace(*ptr))
@@ -1761,6 +2153,16 @@ func validateSubJsonDnsSetting(allSetting *entity.AllSetting) error {
 	return nil
 }
 
+// Same parser as the sub server, so a saved value is never dropped at request time.
+func validateSubJsonClientWarpSetting(allSetting *entity.AllSetting) error {
+	value := strings.TrimSpace(allSetting.SubJsonClientWarp)
+	if _, err := clientwarp.Parse(value); err != nil {
+		return common.NewError("JSON subscription client WARP is invalid:", err.Error())
+	}
+	allSetting.SubJsonClientWarp = value
+	return nil
+}
+
 func (s *SettingService) UpdateSecret(key string, value string) error {
 	switch key {
 	case "tgBotToken", "ldapPassword", "twoFactorToken":
@@ -1788,7 +2190,13 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func gatewayHidesPanel() bool {
+// gatewayHidesSub reports whether the subscription is actually reachable
+// behind an applied gateway: an applied, panel-hiding gateway whose applied
+// PanelRoutes carry the sub path. HidePanel alone is NOT enough — a gateway
+// applied before the sub was enabled (or without its route) leaves the sub
+// server on its own port while gatewayHidesPanel() would claim 443 and hand
+// out dead links (Андрей, 382 report: sub port 2096 vanished).
+func gatewayHidesSub() bool {
 	db := database.GetDB()
 	if db == nil {
 		return false
@@ -1797,10 +2205,21 @@ func gatewayHidesPanel() bool {
 	if err := db.Where("protocol = ?", model.Gateway).Find(&rows).Error; err != nil {
 		return false
 	}
+	st := SettingService{}
+	subPath, _ := st.GetSubPath()
+	subPath = strings.TrimSuffix(strings.TrimSpace(subPath), "/")
+	if subPath == "" {
+		return false
+	}
 	for i := range rows {
 		cfg, ok := tunnel.GatewayConfigFromInbound(&rows[i])
-		if ok && cfg.Applied() && cfg.HidePanel {
-			return true
+		if !ok || !cfg.Applied() || !cfg.HidePanel {
+			continue
+		}
+		for _, r := range cfg.PanelRoutes {
+			if strings.TrimSuffix(strings.TrimSpace(r.Path), "/") == subPath {
+				return true
+			}
 		}
 	}
 	return false
@@ -1845,7 +2264,7 @@ func (s *SettingService) BuildSubURIBase(host string) string {
 			}
 		}
 	}
-	if gatewayHidesPanel() {
+	if gatewayHidesSub() {
 		subPort = 443
 		subTLS = true
 	}
@@ -1946,11 +2365,13 @@ func (s *SettingService) GetDefaultSettings(host string) (any, error) {
 }
 
 var factoryDefaultSecretKeys = map[string]bool{
-	"tgBotToken":      true,
-	"twoFactorToken":  true,
-	"ldapPassword":    true,
-	"smtpPassword":    true,
-	"discordBotToken": true,
+	"tgBotToken":       true,
+	"twoFactorToken":   true,
+	"ldapPassword":     true,
+	"smtpPassword":     true,
+	"discordBotToken":  true,
+	"wechatWebhookURL": true,
+	"wechatToken":      true,
 }
 
 /*
@@ -1965,8 +2386,12 @@ xrayTemplateConfig) are excluded structurally rather than by deny-list.
 func (s *SettingService) GetFactoryDefaults() map[string]string {
 	result := make(map[string]string)
 	for _, field := range reflect_util.GetFields(reflect.TypeFor[entity.AllSetting]()) {
-		key := field.Tag.Get("json")
+		key, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		if key == "" || factoryDefaultSecretKeys[key] {
+			continue
+		}
+		if key == restartOnDepletedKey {
+			result[key] = defaultValueMap["restartXrayOnClientDisable"]
 			continue
 		}
 		if value, ok := defaultValueMap[key]; ok {

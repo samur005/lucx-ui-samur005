@@ -1,3 +1,4 @@
+import { useClientWireguardDevices } from '@/hooks/useClientWireguardDevices';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
@@ -23,12 +24,20 @@ import type { AwgVersion } from '@/lib/xray/inbound-link';
 import { formatInboundLabel } from '@/lib/inbounds/label';
 import { LinkTags, linkMetaText, displaySubLinks } from '@/lib/xray/link-label';
 import { QrPanel } from '@/pages/inbounds/qr';
+import {
+  buildObfuscatedWireguardConfig,
+  buildWgosocksClientLink,
+  wireguardObfuscation,
+} from '@/pages/clients/wireguardConfig'; // LUCX-HOOK: wgobfs
+import { clustermIni, phobosLink } from '@/lib/wgo/link'; // LUCX-HOOK: wgobfs
 import type { ClientRecord, InboundOption } from '@/hooks/useClients';
 import { formatTunnelConfigMeta } from '@/lib/inbounds/label';
 import {
-  buildWireguardClientConfig,
+  buildWireguardDeviceConfigs,
+  // LUCX-HOOK: AWG .conf helpers
   buildAwgClientConfig,
   findAwgInbounds,
+  // END LUCX-HOOK
   findWireguardInbounds,
   isAwgClient,
   isWireguardClient,
@@ -39,6 +48,8 @@ import {
   isAmneziaWGClient,
 } from './amneziawgConfig';
 import { buildTuicClientConfig, findTuicInbound, isTuicClient } from './tuicConfig';
+import { tunnelConfigEndpoints, tunnelEndpointLabel } from './tunnelEndpoints';
+import type { HostRecord } from '@/schemas/api/host';
 
 interface SubSettings {
   enable: boolean;
@@ -55,8 +66,11 @@ interface ClientQrModalProps {
   inboundsById: Record<number, InboundOption>;
   tunnelAllowedIPs?: Record<number, string>;
   subSettings?: SubSettings;
+  hosts?: HostRecord[];
   onOpenChange: (open: boolean) => void;
 }
+
+const NO_HOSTS: HostRecord[] = [];
 
 interface ApiMsg<T = unknown> {
   success?: boolean;
@@ -67,7 +81,7 @@ type QrVariant = 'standard' | 'happ';
 type HappError = 'too_long' | 'unavailable' | null;
 
 const HAPP_CRYPT5_PREFIX = 'happ://crypt5/';
-const HAPP_SETTINGS_PATH = '/settings?subscriptionTab=happ&happTab=links#subscription';
+const HAPP_SETTINGS_PATH = '/settings?subscriptionTab=happ#subscription';
 // QrPanel encodes at error level L; QR version 40 holds 2953 UTF-8 bytes at that level.
 const HAPP_QR_MAX_BYTES = 2953;
 const UTF8_ENCODER = new TextEncoder();
@@ -175,7 +189,7 @@ function SubscriptionQrPresentation({
             showIcon
             title={t('pages.clients.happLinkDisclosure')}
           />
-          <Spin spinning={happLoading}>
+          <Spin aria-live="off" spinning={happLoading}>
             <div style={{ minHeight: happLoading ? 48 : undefined }}>
               {happLink ? (
                 <>
@@ -244,6 +258,7 @@ function ClientQrModalContent({
   inboundsById,
   tunnelAllowedIPs,
   subSettings = DEFAULT_SUB,
+  hosts = NO_HOSTS,
   onOpenChange,
 }: ClientQrModalProps) {
   const { t } = useTranslation();
@@ -341,22 +356,80 @@ function ClientQrModalContent({
     () => findWireguardInbounds(client, inboundsById),
     [client, inboundsById],
   );
+  // LUCX-HOOK: wgobfs — obfuscated inbounds render phobos:// panels instead
+  // of plain endpoint .conf panels (the plain conf cannot connect without the
+  // local obfuscator helper).
+  const plainWgInbounds = useMemo(
+    () => wgInbounds.filter((ib) => !wireguardObfuscation(ib)),
+    [wgInbounds],
+  );
+  const wgoObfsConfigs = useMemo(() => {
+    if (!client || !isWireguardClient(client)) return [];
+    const host = window.location.hostname;
+    const publicHost = subSettings.publicHost ?? '';
+    return wgInbounds
+      .filter((ib) => wireguardObfuscation(ib))
+      .flatMap((ib) =>
+        (wireguardObfuscation(ib)?.presets || []).map((preset) => {
+          const conf = buildObfuscatedWireguardConfig(
+            client,
+            ib,
+            preset,
+            host,
+            publicHost,
+            tunnelAllowedIPs?.[ib.id] ?? '',
+          );
+          return {
+            inbound: ib,
+            preset,
+            conf,
+            link: conf ? phobosLink(conf, client.email) : '',
+            ini: conf ? clustermIni(preset, host) : '',
+          };
+        }),
+      )
+      .filter((c) => !!c.conf);
+  }, [client, wgInbounds, tunnelAllowedIPs, subSettings.publicHost]);
+
+  const wgosocksLinks = useMemo(() => {
+    if (!client) return [];
+    const host = window.location.hostname;
+    const publicHost = subSettings.publicHost ?? '';
+    return (client.inboundIds || [])
+      .map((id) => inboundsById?.[id])
+      .filter((ib): ib is NonNullable<typeof ib> => ib?.protocol === 'wgosocks')
+      .map((ib) => ({
+        inbound: ib,
+        link: buildWgosocksClientLink(client.email, ib, host, publicHost),
+      }))
+      .filter((r) => !!r.link);
+  }, [client, inboundsById, subSettings.publicHost]);
+
+  const wireguardDevices = useClientWireguardDevices(
+    client?.email,
+    open && plainWgInbounds.length > 0,
+  );
   const wgConfigs = useMemo(() => {
     if (!client || !isWireguardClient(client)) return [];
-    return wgInbounds
-      .map((ib) => {
-        const address = tunnelAllowedIPs?.[ib.id] ?? '';
-        const text = buildWireguardClientConfig(
-          client,
-          ib,
-          window.location.hostname,
-          subSettings.publicHost ?? '',
-          address,
-        );
-        return { inbound: ib, text };
-      })
-      .filter((c) => !!c.text);
-  }, [client, wgInbounds, tunnelAllowedIPs, subSettings.publicHost]);
+    // LUCX-HOOK: plain kernel-WG inbounds only — obscured ones render phobos panels.
+    return buildWireguardDeviceConfigs(
+      client,
+      plainWgInbounds,
+      wireguardDevices.data,
+      tunnelAllowedIPs,
+      hosts,
+      window.location.hostname,
+      subSettings.publicHost ?? '',
+      true,
+    );
+  }, [
+    client,
+    plainWgInbounds,
+    wireguardDevices.data,
+    tunnelAllowedIPs,
+    subSettings.publicHost,
+    hosts,
+  ]);
 
   const awgInbounds = useMemo(
     () => findAmneziaWGInbounds(client, inboundsById),
@@ -364,20 +437,19 @@ function ClientQrModalContent({
   );
   const awgConfigs = useMemo(() => {
     if (!client || !isAmneziaWGClient(client)) return [];
+    const host = window.location.hostname;
+    const publicHost = subSettings.publicHost ?? '';
     return awgInbounds
-      .map((ib) => {
+      .flatMap((ib) => {
         const address = tunnelAllowedIPs?.[ib.id] ?? '';
-        const text = buildAmneziaWGClientConfig(
-          client,
-          ib,
-          window.location.hostname,
-          subSettings.publicHost ?? '',
-          address,
-        );
-        return { inbound: ib, text };
+        return tunnelConfigEndpoints(ib, hosts, host, publicHost).map((ep) => ({
+          inbound: ib,
+          endpoint: tunnelEndpointLabel(ep),
+          text: buildAmneziaWGClientConfig(client, ib, host, publicHost, address, ep),
+        }));
       })
       .filter((c) => !!c.text);
-  }, [client, awgInbounds, tunnelAllowedIPs, subSettings.publicHost]);
+  }, [client, awgInbounds, tunnelAllowedIPs, subSettings.publicHost, hosts]);
 
   // LUCX-HOOK: AWG — one .conf panel per attached AWG inbound.
   const kernelAwgInbounds = useMemo(
@@ -414,15 +486,15 @@ function ClientQrModalContent({
   // END LUCX-HOOK
 
   const tuicInbound = useMemo(() => findTuicInbound(client, inboundsById), [client, inboundsById]);
-  const tuicConfigText = useMemo(() => {
-    if (!client || !tuicInbound || !isTuicClient(client)) return '';
-    return buildTuicClientConfig(
-      client,
-      tuicInbound,
-      window.location.hostname,
-      subSettings.publicHost ?? '',
-    );
-  }, [client, tuicInbound, subSettings.publicHost]);
+  const tuicConfigs = useMemo(() => {
+    if (!client || !tuicInbound || !isTuicClient(client)) return [];
+    const host = window.location.hostname;
+    const publicHost = subSettings.publicHost ?? '';
+    return tunnelConfigEndpoints(tuicInbound, hosts, host, publicHost, 'clash').map((ep) => ({
+      endpoint: tunnelEndpointLabel(ep),
+      text: buildTuicClientConfig(client, tuicInbound, host, publicHost, ep),
+    }));
+  }, [client, tuicInbound, subSettings.publicHost, hosts]);
 
   const hasAnything =
     !!subLink ||
@@ -430,7 +502,7 @@ function ClientQrModalContent({
     wgConfigs.length > 0 ||
     awgConfigs.length > 0 ||
     kernelAwgConfigs.length > 0 ||
-    !!tuicConfigText ||
+    tuicConfigs.length > 0 ||
     links.length > 0;
 
   // The reset runs during render so the effect only carries the request.
@@ -520,8 +592,70 @@ function ClientQrModalContent({
         ),
       });
     });
-    wgConfigs.forEach(({ inbound, text }) => {
-      const meta = formatTunnelConfigMeta(inbound, client?.email, wgConfigs.length);
+    // LUCX-HOOK: wgobfs + wgosocks panels come before the plain .conf panels.
+    wgoObfsConfigs.forEach(({ inbound, preset, conf, link, ini }) => {
+      const label = (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <Tag color="geekblue" style={{ margin: 0 }}>
+            wgobfs · {preset.masking}
+          </Tag>
+          <span style={{ opacity: 0.85, fontSize: 12 }}>
+            {formatInboundLabel(inbound.tag, inbound.remark)} — {preset.name || preset.id}
+          </span>
+        </span>
+      );
+      out.push({
+        key: `wgo-${inbound.id}-${preset.id}`,
+        label,
+        children: (
+          <>
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={t('pages.clients.wgoHelperWarning')}
+            />
+            <QrPanel
+              value={link}
+              remark={`${client?.email || ''} — phobos ${preset.name || preset.id}`}
+            />
+            <QrPanel
+              value={conf}
+              showQr={false}
+              remark={`${client?.email || ''} — ${preset.name || preset.id}.conf`}
+              downloadName={`${client?.email || 'client'}-${preset.name || preset.id}.conf`}
+            />
+            {(preset.masking === 'NONE' || preset.masking === 'STUN') && (
+              <QrPanel
+                value={ini}
+                showQr={false}
+                remark={`${client?.email || ''} — ${preset.name || preset.id} (ClusterM INI)`}
+                downloadName={`${client?.email || 'client'}-${preset.name || preset.id}.ini`}
+              />
+            )}
+          </>
+        ),
+      });
+    });
+    // LUCX-HOOK: wgosocks — one phobos:// panel per attached SOCKS5-exit inbound.
+    wgosocksLinks.forEach(({ inbound, link }) => {
+      out.push({
+        key: `wgosocks-${inbound.id}`,
+        label: (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Tag color="volcano" style={{ margin: 0 }}>
+              wgobfs SOCKS5
+            </Tag>
+            <span style={{ opacity: 0.85, fontSize: 12 }}>
+              {formatInboundLabel(inbound.tag, inbound.remark)}
+            </span>
+          </span>
+        ),
+        children: <QrPanel value={link} remark={`${client?.email || ''} — phobos socks5`} />,
+      });
+    });
+    wgConfigs.forEach(({ inbound, deviceId, endpoint, text }) => {
+      const meta = formatTunnelConfigMeta(inbound, client?.email, wgConfigs.length, endpoint);
       const label = (
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <Tag color="cyan" style={{ margin: 0 }}>
@@ -531,13 +665,23 @@ function ClientQrModalContent({
         </span>
       );
       out.push({
-        key: `wg-config-${inbound.id}`,
+        key: `wg-config-${inbound.id}-${deviceId}-${endpoint}`,
         label,
-        children: <QrPanel value={text} remark={meta.qrRemark} downloadName={meta.fileName} />,
+        children: (
+          <QrPanel
+            value={text}
+            remark={meta.qrRemark}
+            downloadName={
+              deviceId === 'primary'
+                ? meta.fileName
+                : meta.fileName.replace(/\.conf$/, `-${deviceId}.conf`)
+            }
+          />
+        ),
       });
     });
-    awgConfigs.forEach(({ inbound, text }) => {
-      const meta = formatTunnelConfigMeta(inbound, client?.email, awgConfigs.length);
+    awgConfigs.forEach(({ inbound, endpoint, text }) => {
+      const meta = formatTunnelConfigMeta(inbound, client?.email, awgConfigs.length, endpoint);
       const label = (
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <Tag color="purple" style={{ margin: 0 }}>
@@ -547,7 +691,7 @@ function ClientQrModalContent({
         </span>
       );
       out.push({
-        key: `awg-config-${inbound.id}`,
+        key: `awg-config-${inbound.id}-${endpoint}`,
         label,
         children: <QrPanel value={text} remark={meta.qrRemark} downloadName={meta.fileName} />,
       });
@@ -610,23 +754,28 @@ function ClientQrModalContent({
       });
     }
     // END LUCX-HOOK
-    if (tuicConfigText) {
+    tuicConfigs.forEach(({ endpoint, text }) => {
+      const name = client?.email || 'tuic';
+      const multi = tuicConfigs.length > 1 ? endpoint : '';
       out.push({
-        key: 'tuic-config',
+        key: `tuic-config-${endpoint}`,
         label: (
-          <Tag color="orange" style={{ margin: 0 }}>
-            {t('pages.clients.tuicConfig')}
-          </Tag>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Tag color="orange" style={{ margin: 0 }}>
+              {t('pages.clients.tuicConfig')}
+            </Tag>
+            {multi && <span style={{ opacity: 0.85, fontSize: 12 }}>{multi}</span>}
+          </span>
         ),
         children: (
           <QrPanel
-            value={tuicConfigText}
-            remark={client?.email || 'tuic'}
-            downloadName={`${client?.email || 'tuic'}.yaml`}
+            value={text}
+            remark={[name, multi].filter(Boolean).join(' - ')}
+            downloadName={`${[name, multi.replace(/[^\w.-]+/g, '_')].filter(Boolean).join('-')}.yaml`}
           />
         ),
       });
-    }
+    });
     return out;
   }, [
     subLink,
@@ -644,7 +793,9 @@ function ClientQrModalContent({
     selectVariant,
     regenerateHappLink,
     openHappSettings,
-    tuicConfigText,
+    tuicConfigs,
+    wgoObfsConfigs,
+    wgosocksLinks,
     t,
   ]);
 
@@ -665,7 +816,15 @@ function ClientQrModalContent({
       centered
       onCancel={() => onOpenChange(false)}
     >
-      <Spin spinning={loading}>
+      {/* LUCX-HOOK: aria-live off — screen readers must not announce every stats tick */}
+      <Spin aria-live="off" spinning={loading}>
+        {client &&
+          plainWgInbounds.length > 0 &&
+          !client.privateKey &&
+          !wireguardDevices.data &&
+          !/^[A-Za-z0-9+/]{43}=$/.test(client.password || '') && (
+            <Alert type="info" showIcon title={t('pages.xray.wireguard.kernelPrivateKeyMissing')} />
+          )}
         {!client?.subId && !loading && (
           <div style={{ padding: 24, textAlign: 'center', opacity: 0.6 }}>
             {t('pages.clients.noSubId')}

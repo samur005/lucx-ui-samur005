@@ -6,7 +6,7 @@
 
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Button, Input, Radio, Upload, message } from 'antd';
+import { Alert, Button, Input, InputNumber, Radio, Switch, Upload, message } from 'antd';
 import { UploadOutlined } from '@ant-design/icons';
 import { useQuery } from '@tanstack/react-query';
 import { useFormContext, useWatch } from 'react-hook-form';
@@ -20,6 +20,7 @@ const SITE_PROMPT =
 
 export default function CoverFields() {
   const { t } = useTranslation();
+  const [messageApi, messageContextHolder] = message.useMessage();
   const inboundId = useAwgInboundId();
   const { setValue } = useFormContext();
   const siteSource = useWatch({ name: 'settings.siteSource' }) as string | undefined;
@@ -38,12 +39,12 @@ export default function CoverFields() {
 
   const copyPrompt = async () => {
     await navigator.clipboard.writeText(SITE_PROMPT);
-    void message.success(t('pages.inbounds.form.tproxySitePromptCopied'));
+    void messageApi.success(t('pages.inbounds.form.tproxySitePromptCopied'));
   };
 
   const uploadZip = (file: File) => {
     if (!inboundId) {
-      void message.warning(t('pages.inbounds.form.tproxySaveFirst'));
+      void messageApi.warning(t('pages.inbounds.form.tproxySaveFirst'));
       return false;
     }
     setBusy(true);
@@ -51,7 +52,7 @@ export default function CoverFields() {
       try {
         await tunnelsApi.tproxyUploadSite(inboundId, file);
         await siteQuery.refetch();
-        void message.success(t('pages.tunnels.tproxy.toasts.siteUploaded'));
+        void messageApi.success(t('pages.tunnels.tproxy.toasts.siteUploaded'));
       } finally {
         setBusy(false);
       }
@@ -66,6 +67,7 @@ export default function CoverFields() {
 
   return (
     <>
+      {messageContextHolder}
       <Alert
         type="info"
         showIcon
@@ -95,7 +97,7 @@ export default function CoverFields() {
       {siteSource === 'zip' && (
         <FormItemLike>
           <Upload beforeUpload={uploadZip} maxCount={1} accept=".zip" disabled={busy}>
-            <Button icon={<UploadOutlined />} loading={busy}>
+            <Button icon={<UploadOutlined aria-hidden />} loading={busy}>
               {t('pages.inbounds.form.tproxySiteZip')}
             </Button>
           </Upload>
@@ -149,6 +151,25 @@ export default function CoverFields() {
           {t('pages.inbounds.form.coverRoutesHint')}
         </div>
       </FormItemLike>
+      {/* LUCX-HOOK: local site port + sign-in page (lucx.342) */}
+      <FormField
+        name={['settings', 'localPort']}
+        label={t('pages.inbounds.form.coverLocalPort')}
+        tooltip={t('pages.inbounds.form.coverLocalPortHint')}
+      >
+        <InputNumber min={0} max={65534} placeholder="8081" style={{ width: '100%' }} />
+      </FormField>
+      {siteSource !== 'upstream' && (
+        <FormField
+          name={['settings', 'loginPage']}
+          label={t('pages.inbounds.form.coverLoginPage')}
+          tooltip={t('pages.inbounds.form.coverLoginPageHint')}
+          valueProp="checked"
+        >
+          <Switch />
+        </FormField>
+      )}
+      {/* END LUCX-HOOK */}
       <FormField
         name={['settings', 'certFile']}
         label={t('pages.inbounds.form.trustTunnelCertFile')}

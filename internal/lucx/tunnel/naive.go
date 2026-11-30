@@ -219,11 +219,11 @@ func caddyGlobalBraceIndex(s string) int {
 func forceCaddySafeGlobal(raw string) string {
 	s := caddyAdminStmt.ReplaceAllString(raw, "")
 	s = strings.TrimRight(s, "\n") + "\n"
-	const inject = "\n\tadmin off\n\tskip_install_trust\n"
+	const inject = "\n\tadmin off\n\tgrace_period 1s\n\tskip_install_trust\n"
 	if brace := caddyGlobalBraceIndex(s); brace >= 0 {
 		return s[:brace+1] + inject + s[brace+1:]
 	}
-	return "{\n\tadmin off\n\tskip_install_trust\n}\n\n" + s
+	return "{\n\tadmin off\n\tgrace_period 1s\n\tskip_install_trust\n}\n\n" + s
 }
 
 // HardenRawCaddyfile is what a raw config becomes before caddy sees it, so the
@@ -270,6 +270,7 @@ func (c NaiveConfig) RenderCaddyfile(extraAuth []AuthPair, accessLogPath string)
 	var b strings.Builder
 	b.WriteString("{\n")
 	b.WriteString("\tadmin off\n")
+	b.WriteString("\tgrace_period 1s\n")
 	// Caddy tries to install its internal CA root into the system trust
 	// store whenever a localhost/internal cert appears — pointless for a
 	// headless sidecar and noisy in the log.
@@ -294,6 +295,9 @@ func (c NaiveConfig) RenderCaddyfile(extraAuth []AuthPair, accessLogPath string)
 		bind = caddyToken(listen)
 	}
 	c.writeSite(&b, bind, extraAuth, accessLogPath)
+	if c.UseAcme {
+		writeHTTPRedirectSite(&b, "http://", bind)
+	}
 	return b.String()
 }
 
@@ -356,18 +360,32 @@ func (c NaiveConfig) writeSite(b *strings.Builder, bind string, extraAuth []Auth
 	b.WriteString("}\n")
 }
 
-func (c NaiveConfig) appendForwardProxy(b *strings.Builder, extra []AuthPair, indent string) {
-	b.WriteString(indent + "forward_proxy {\n")
-	in := indent + "\t"
+// forwardProxyAuth returns the credential pairs emitted by the renderer.
+func (c NaiveConfig) forwardProxyAuth(extra []AuthPair) []AuthPair {
+	pairs := make([]AuthPair, 0, len(extra)+1)
 	if u := strings.TrimSpace(c.AuthUser); u != "" {
-		b.WriteString(in + "basic_auth " +
-			caddyToken(u) + " " +
-			caddyToken(strings.TrimSpace(c.AuthPass)) + "\n")
+		pairs = append(pairs, AuthPair{User: u, Pass: strings.TrimSpace(c.AuthPass)})
 	}
 	for _, pair := range extra {
-		if strings.TrimSpace(pair.User) == "" {
-			continue
+		if strings.TrimSpace(pair.User) != "" {
+			pairs = append(pairs, pair)
 		}
+	}
+	return pairs
+}
+
+func (c NaiveConfig) appendForwardProxy(b *strings.Builder, extra []AuthPair, indent string) {
+	c.appendForwardProxyMatched(b, extra, indent, "")
+}
+
+func (c NaiveConfig) appendForwardProxyMatched(b *strings.Builder, extra []AuthPair, indent, matcher string) {
+	b.WriteString(indent + "forward_proxy")
+	if matcher != "" {
+		b.WriteString(" " + matcher)
+	}
+	b.WriteString(" {\n")
+	in := indent + "\t"
+	for _, pair := range c.forwardProxyAuth(extra) {
 		b.WriteString(in + "basic_auth " + caddyToken(pair.User) + " " + caddyToken(pair.Pass) + "\n")
 	}
 	b.WriteString(in + "hide_ip\n")

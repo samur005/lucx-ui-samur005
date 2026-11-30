@@ -1,5 +1,6 @@
 import { Base64, Wireguard } from '@/utils';
 import { effectiveMtu } from '@/lib/xray/amneziawg-obfuscation';
+import { AmneziaWGKeepAliveRangeSchema } from '@/schemas/primitives/keepalive';
 
 import type { Inbound } from '@/schemas/api/inbound';
 import type { AmneziawgInboundSettings } from '@/schemas/protocols/inbound/amneziawg';
@@ -14,14 +15,27 @@ import type { ExternalProxyEntry } from '@/schemas/protocols/stream/external-pro
 import type { FinalMaskStreamSettings } from '@/schemas/protocols/stream/finalmask';
 import type { XHttpStreamSettings } from '@/schemas/protocols/stream/xhttp';
 
+// LUCX-HOOK: AWG vpn:// builder helpers
 import { collapseKeepaliveForVersion } from '@/lib/awg/timer';
-import { bytesFromBase64Url, isQCompress, vpnUriFromConf } from '@/lib/awg/vpnuri'; // LUCX-HOOK
-import { awgIBytes, awgWorstCaseIBytesBudget } from './awg-budget'; // LUCX-HOOK
-import { awgPortableIField } from './awg-descriptor'; // LUCX-HOOK
+import { bytesFromBase64Url, isQCompress, toBase64Url, vpnUriFromConf } from '@/lib/awg/vpnuri';
+import { awgIBytes, awgWorstCaseIBytesBudget } from './awg-budget';
+import { awgPortableIField } from './awg-descriptor';
+// END LUCX-HOOK
+import { resolveXmuxExclusivity } from './stream-wire-normalize';
 import { parseGeckoPacketSize } from '@/lib/xray/forms/transport/FinalMaskForm';
+import { UTLS_FINGERPRINT } from '@/schemas/primitives';
+import { hasWgQuickHook, joinConfLines } from './conf-lines';
 import { getHeaderValue } from './headers';
+import { encodeOpenfluxLink } from './openflux-link';
+import { genMasterdnsLink } from './masterdns-link'; // LUCX-HOOK: MasterDNSVPN config wrapper
+import { gcm } from '@noble/ciphers/aes.js'; // LUCX-HOOK: csqtt link cipher
+import { concatBytes, utf8ToBytes } from '@noble/ciphers/utils.js'; // LUCX-HOOK
+import { sha256 } from '@noble/hashes/sha2.js'; // LUCX-HOOK
+import { hmac } from '@noble/hashes/hmac.js'; // LUCX-HOOK
 import { canEnableTlsFlow } from './protocol-capabilities';
 import { deriveSpiderX } from './spider-x';
+import { vlessEncryptionAuthKind } from './vless-encryption';
+import { normalizeTuicCongestionController, resolveTuicServerSettings } from '@/lib/tuic';
 
 // Share-link generators. Each per-protocol fn takes a typed inbound plus
 // client overrides and returns a URL (or '' when the protocol doesn't
@@ -87,12 +101,14 @@ function buildXhttpExtra(xhttp: XHttpStreamSettings | undefined): Record<string,
     'uplinkDataPlacement',
     'uplinkDataKey',
     'scMaxEachPostBytes',
+    'scMinPostsIntervalMs',
   ] as const;
   // Values matching xray-core's own defaults stay off the wire — old panels
   // seeded them into every config and the literal values are a DPI
   // fingerprint (#5141). Mirrors the sub service's filter.
   const coreDefaults: Partial<Record<(typeof stringFields)[number], string>> = {
     scMaxEachPostBytes: '1000000',
+    scMinPostsIntervalMs: '30',
   };
   for (const k of stringFields) {
     const v = xhttp[k];
@@ -106,6 +122,17 @@ function buildXhttpExtra(xhttp: XHttpStreamSettings | undefined): Record<string,
   }
   if (typeof extra.sessionIDKey === 'string') {
     extra.sessionKey = extra.sessionIDKey;
+  }
+
+  if (xhttp.xmux && Object.keys(xhttp.xmux).length > 0) {
+    extra.xmux = resolveXmuxExclusivity(xhttp.xmux);
+  }
+  if (xhttp.downloadSettings && Object.keys(xhttp.downloadSettings).length > 0) {
+    extra.downloadSettings = xhttp.downloadSettings;
+  }
+  if (xhttp.noGRPCHeader) extra.noGRPCHeader = true;
+  if (xhttp.uplinkChunkSize && xhttp.uplinkChunkSize !== '0') {
+    extra.uplinkChunkSize = xhttp.uplinkChunkSize;
   }
 
   // Headers on the wire are a record; emit them as a map upstream's
@@ -149,9 +176,53 @@ function hasShareableFinalMaskValue(value: unknown): boolean {
   return true;
 }
 
+function withLegacyFragmentRanges(finalmask: FinalMaskStreamSettings): FinalMaskStreamSettings {
+  // Stored rows reach here unparsed: dropEmptyFinalMask deletes an empty `tcp` on save.
+  if (!Array.isArray(finalmask.tcp)) return finalmask;
+  let changed = false;
+  const tcp = finalmask.tcp.map((mask) => {
+    if (mask.type !== 'fragment' || !mask.settings) return mask;
+
+    const settings = mask.settings;
+    const legacy: Record<string, unknown> = {};
+    if (settings.length === undefined && Array.isArray(settings.lengths)) {
+      const length = settings.lengths.at(-1);
+      if (typeof length === 'string' && length.trim().length > 0) legacy.length = length;
+    }
+    if (settings.delay === undefined && Array.isArray(settings.delays)) {
+      const delay = settings.delays.at(-1);
+      if (typeof delay === 'string' && delay.trim().length > 0) legacy.delay = delay;
+    }
+    if (Object.keys(legacy).length === 0) return mask;
+
+    changed = true;
+    return { ...mask, settings: { ...settings, ...legacy } };
+  });
+
+  return changed ? { ...finalmask, tcp } : finalmask;
+}
+
+// The "filter" mask (xray-core 26.10.21) screens the listener's source IPs, and a client core older
+// than it refuses the unknown type. Mirrors dropServerOnlyFinalMasks in internal/sub.
+function withoutServerOnlyMasks(finalmask: FinalMaskStreamSettings): FinalMaskStreamSettings {
+  const next: Record<string, unknown> = { ...finalmask };
+  let changed = false;
+  for (const layer of ['tcp', 'udp'] as const) {
+    const masks = finalmask[layer];
+    if (!Array.isArray(masks)) continue;
+    const kept = masks.filter((mask) => mask?.type !== 'filter');
+    if (kept.length === masks.length) continue;
+    changed = true;
+    if (kept.length > 0) next[layer] = kept;
+    else delete next[layer];
+  }
+  return changed ? (next as FinalMaskStreamSettings) : finalmask;
+}
+
 function serializeFinalMask(finalmask: FinalMaskStreamSettings | undefined): string {
   if (!finalmask) return '';
-  return hasShareableFinalMaskValue(finalmask) ? JSON.stringify(finalmask) : '';
+  const shareable = withLegacyFragmentRanges(withoutServerOnlyMasks(finalmask));
+  return hasShareableFinalMaskValue(shareable) ? JSON.stringify(shareable) : '';
 }
 
 function applyFinalMaskToObj(
@@ -170,6 +241,18 @@ function externalProxyAlpn(value: ExternalProxyEntry['alpn']): string {
 function externalProxyPins(value: ExternalProxyEntry['pinnedPeerCertSha256']): string {
   if (Array.isArray(value)) return value.filter(Boolean).join(',');
   return '';
+}
+
+// Xray drops cipherSuites under every uTLS fingerprint and reads an empty one as
+// chrome, so a link carrying cs must ask for unsafe; the sub server does the same.
+function pinUnsafeFingerprintForCipherSuites(
+  link: URLSearchParams | Record<string, unknown>,
+): void {
+  if (link instanceof URLSearchParams) {
+    if (link.get('cs') && !link.get('fp')) link.set('fp', UTLS_FINGERPRINT.UTLS_UNSAFE);
+  } else if (link.cs && !link.fp) {
+    link.fp = UTLS_FINGERPRINT.UTLS_UNSAFE;
+  }
 }
 
 function applyExternalProxyTLSObj(
@@ -192,6 +275,8 @@ function applyExternalProxyTLSObj(
   }
   if (externalProxy.echConfigList && externalProxy.echConfigList.length > 0)
     obj.ech = externalProxy.echConfigList;
+  if (externalProxy.cipherSuites && externalProxy.cipherSuites.length > 0)
+    obj.cs = externalProxy.cipherSuites;
 }
 
 export interface GenVmessLinkInput {
@@ -294,9 +379,13 @@ export function genVmessLink(input: GenVmessLinkInput): string {
     if (tlsSettings.settings.pinnedPeerCertSha256.length > 0) {
       obj.pcs = tlsSettings.settings.pinnedPeerCertSha256.join(',');
     }
+    if (tlsSettings.cipherSuites && tlsSettings.cipherSuites.length > 0) {
+      obj.cs = tlsSettings.cipherSuites;
+    }
   }
 
   applyExternalProxyTLSObj(externalProxy, obj, tls);
+  pinUnsafeFingerprintForCipherSuites(obj);
 
   return 'vmess://' + Base64.encode(JSON.stringify(obj, null, 2));
 }
@@ -351,6 +440,8 @@ function applyExternalProxyTLSParams(
   }
   if (externalProxy.echConfigList && externalProxy.echConfigList.length > 0)
     params.set('ech', externalProxy.echConfigList);
+  if (externalProxy.cipherSuites && externalProxy.cipherSuites.length > 0)
+    params.set('cs', externalProxy.cipherSuites);
 }
 
 export interface GenVlessLinkInput {
@@ -454,10 +545,14 @@ export function genVlessLink(input: GenVlessLinkInput): string {
       if (tls.settings.pinnedPeerCertSha256.length > 0) {
         params.set('pcs', tls.settings.pinnedPeerCertSha256.join(','));
       }
+      if (tls.cipherSuites && tls.cipherSuites.length > 0) {
+        params.set('cs', tls.cipherSuites);
+      }
     }
     applyExternalProxyTLSParams(externalProxy, params, security);
   } else if (security === 'reality') {
     params.set('security', 'reality');
+    params.set('support-x25519mlkem768', 'true');
     if (stream.security === 'reality') {
       const reality = stream.realitySettings;
       params.set('pbk', reality.settings.publicKey);
@@ -478,10 +573,8 @@ export function genVlessLink(input: GenVlessLinkInput): string {
     params.set('security', 'none');
   }
 
-  // XTLS Vision flow: TCP over tls/reality (classic) or XHTTP+vlessenc (the
-  // VLESS-level encryption stands in for transport TLS). Mirrors the backend's
-  // vlessFlowAllowed and the form's flow-field gating so panel link, share
-  // link and subscription agree.
+  // Same gate as the backend's vlessFlowAllowed and the form's flow field, so the
+  // panel link, share link and subscription agree.
   if (
     flow.length > 0 &&
     canEnableTlsFlow({
@@ -493,6 +586,7 @@ export function genVlessLink(input: GenVlessLinkInput): string {
     params.set('flow', flow);
   }
 
+  pinUnsafeFingerprintForCipherSuites(params);
   const url = new URL(
     `vless://${applyVlessRoute(clientId, externalProxy?.vlessRoute)}@${formatUrlHost(address)}:${port}`,
   );
@@ -559,6 +653,9 @@ function writeTlsParams(
   }
   if (tls.settings.pinnedPeerCertSha256.length > 0) {
     params.set('pcs', tls.settings.pinnedPeerCertSha256.join(','));
+  }
+  if (tls.cipherSuites && tls.cipherSuites.length > 0) {
+    params.set('cs', tls.cipherSuites);
   }
 }
 
@@ -633,6 +730,7 @@ export function genTrojanLink(input: GenTrojanLinkInput): string {
     params.set('security', 'none');
   }
 
+  pinUnsafeFingerprintForCipherSuites(params);
   const url = new URL(
     `trojan://${encodeURIComponent(clientPassword)}@${formatUrlHost(address)}:${port}`,
   );
@@ -651,13 +749,8 @@ export interface GenShadowsocksLinkInput {
   externalProxy?: ExternalProxyEntry | null;
 }
 
-// Shadowsocks 2022 share link. The userinfo portion is base64(method:pw)
-// for single-user and base64(method:settingsPw:clientPw) for multi-user
-// 2022-blake3. Legacy SS (non-2022) leaves the password out of the
-// userinfo entirely — matches the legacy class's password-array logic.
-// Note: legacy `isSSMultiUser` returns true for everything except
-// 2022-blake3-chacha20-poly1305 (a curious classification, but we
-// preserve it for byte-stable parity).
+// Shadowsocks share link: base64(method:clientPw) for legacy SS, and
+// percent-encoded method:serverPw:clientPw for 2022-blake3 (SIP022).
 export function genShadowsocksLink(input: GenShadowsocksLinkInput): string {
   const {
     inbound,
@@ -699,11 +792,11 @@ export function genShadowsocksLink(input: GenShadowsocksLinkInput): string {
     params.set('plugin', `obfs-local;obfs=http;obfs-host=${host}`);
   }
 
+  pinUnsafeFingerprintForCipherSuites(params);
   const isSS2022 = settings.method.substring(0, 4) === '2022';
-  const isSSMultiUser = settings.method !== '2022-blake3-chacha20-poly1305';
   const passwords: string[] = [];
   if (isSS2022) passwords.push(settings.password);
-  if (isSSMultiUser) passwords.push(clientPassword);
+  passwords.push(clientPassword);
 
   if (isSS2022) {
     // SIP022 (2022-blake3-*) forbids base64 userinfo: method and each key are
@@ -891,15 +984,16 @@ export function genTuicLink(input: GenTuicLinkInput): string {
   if (!clientUuid || !clientPassword) return '';
 
   const rawSettings = inbound.settings as Record<string, unknown>;
-  const server = (rawSettings.server as Record<string, unknown>) ?? rawSettings;
+  const server = resolveTuicServerSettings(rawSettings);
   const host = formatUrlHost(externalProxy?.dest || address);
   const targetPort = externalProxy?.port || port;
 
   const url = new URL(
     `tuic://${encodeURIComponent(clientUuid)}:${encodeURIComponent(clientPassword)}@${host}:${targetPort}`,
   );
-  const cc =
-    (server.congestion_control as string) || (rawSettings.congestion_control as string) || 'bbr';
+  const cc = normalizeTuicCongestionController(
+    server.congestion_control ?? rawSettings.congestion_control,
+  );
   url.searchParams.set('congestion_control', cc);
 
   const epAlpn = externalProxyAlpn(externalProxy?.alpn);
@@ -938,6 +1032,7 @@ export interface GenWireguardLinkInput {
   port: number;
   remark?: string;
   peerIndex: number;
+  finalmask?: FinalMaskStreamSettings;
 }
 
 // Wireguard share link: wireguard://<peerPrivKey>@<host>:<port>
@@ -948,7 +1043,9 @@ export interface GenWireguardLinkInput {
 export function genWireguardLink(input: GenWireguardLinkInput): string {
   const { settings, address, port, remark = '', peerIndex } = input;
   const peer = settings.peers[peerIndex];
-  if (!peer) return '';
+  // LUCX-HOOK: public-only imports cannot produce usable client credentials.
+  if (!peer?.privateKey) return '';
+  // END LUCX-HOOK
 
   const url = new URL(`wireguard://${formatUrlHost(address)}:${port}`);
   url.username = peer.privateKey ?? '';
@@ -962,6 +1059,7 @@ export function genWireguardLink(input: GenWireguardLinkInput): string {
   if (typeof settings.mtu === 'number' && settings.mtu > 0) {
     url.searchParams.set('mtu', String(settings.mtu));
   }
+  applyFinalMaskToParams(input.finalmask, url.searchParams);
 
   url.hash = encodeURIComponent(remark);
   return url.toString();
@@ -976,31 +1074,34 @@ export function genWireguardLink(input: GenWireguardLinkInput): string {
 export function genWireguardConfig(input: GenWireguardLinkInput): string {
   const { settings, address, port, remark = '', peerIndex } = input;
   const peer = settings.peers[peerIndex];
-  if (!peer) return '';
+  // LUCX-HOOK: public-only imports cannot produce usable client credentials.
+  if (!peer?.privateKey) return '';
+  // END LUCX-HOOK
 
   const pubKey =
     settings.secretKey.length > 0 ? Wireguard.generateKeypair(settings.secretKey).publicKey : '';
 
-  let txt = `[Interface]\n`;
-  txt += `PrivateKey = ${peer.privateKey ?? ''}\n`;
-  txt += `Address = ${peer.allowedIPs.join(', ')}\n`;
-  txt += `DNS = ${settings.dns || '1.1.1.1, 1.0.0.1'}\n`;
+  const lines = [
+    '[Interface]',
+    `PrivateKey = ${peer.privateKey ?? ''}`,
+    `Address = ${peer.allowedIPs.join(', ')}`,
+    `DNS = ${settings.dns || '1.1.1.1, 1.0.0.1'}`,
+  ];
   if (typeof settings.mtu === 'number' && settings.mtu > 0) {
-    txt += `MTU = ${settings.mtu}\n`;
+    lines.push(`MTU = ${settings.mtu}`);
   }
-  txt += `\n# ${remark}\n`;
-  txt += `[Peer]\n`;
-  txt += `PublicKey = ${pubKey}\n`;
-  txt += `AllowedIPs = 0.0.0.0/0, ::/0\n`;
-  txt += `Endpoint = ${address}:${port}`;
+  lines.push('', `# ${remark}`, '[Peer]', `PublicKey = ${pubKey}`, 'AllowedIPs = 0.0.0.0/0, ::/0');
+  lines.push(`Endpoint = ${address}:${port}`);
   if (peer.preSharedKey && peer.preSharedKey.length > 0) {
-    txt += `\nPresharedKey = ${peer.preSharedKey}`;
+    lines.push(`PresharedKey = ${peer.preSharedKey}`);
   }
-  {
-    const ka = awgTimerEmit(peer.keepAlive as string | number | undefined);
-    if (ka) txt += `\nPersistentKeepalive = ${ka}\n`;
-  }
-  return txt;
+  // LUCX-HOOK: zero S is "do not pad" — the line stays in the .conf even
+  // when 0, or the client pads to its own default; keepalive emits AWG3
+  // ranges (awgTimerEmit), I-fields go through the portable filter.
+  const ka = awgTimerEmit(peer.keepAlive as string | number | undefined);
+  if (ka) lines.push(`PersistentKeepalive = ${ka}`);
+  lines.push('');
+  return joinConfLines(lines);
 }
 
 // Shared input shape for both the per-client vpn:// link and .conf
@@ -1040,44 +1141,31 @@ export function genAmneziaWGConfig(input: GenAmneziaWGLinkInput): string {
   if (!client) return '';
   const server = settings.server;
 
-  // These land unescaped in the .conf; a newline would inject a config line
-  // (e.g. a rogue PostUp) — same guard as the panel's other two emitters.
-  for (const v of [
-    client.privateKey ?? '',
-    server.primaryDns ?? '',
-    server.secondaryDns ?? '',
-    remark,
-  ]) {
-    if (/[\r\n]/.test(v)) return '';
-  }
-
-  let txt = `[Interface]\n`;
-  txt += `PrivateKey = ${client.privateKey ?? ''}\n`;
-  txt += `Address = ${(client.allowedIPs ?? []).join(', ')}\n`;
+  const lines = [
+    '[Interface]',
+    `PrivateKey = ${client.privateKey ?? ''}`,
+    `Address = ${(client.allowedIPs ?? []).join(', ')}`,
+  ];
   const dns = [server.primaryDns, server.secondaryDns].filter((v) => !!v && v.trim() !== '');
-  if (dns.length > 0) txt += `DNS = ${dns.join(', ')}\n`;
-  txt += `MTU = ${effectiveMtu(server.mtu, server.s4)}\n`;
-  txt += `Jc = ${server.jc}\n`;
-  txt += `Jmin = ${server.jmin}\n`;
-  txt += `Jmax = ${server.jmax}\n`;
-  txt += `S1 = ${server.s1}\n`;
-  txt += `S2 = ${server.s2}\n`;
-  txt += `S3 = ${server.s3}\n`;
-  txt += `S4 = ${server.s4}\n`;
-  txt += `${amneziaWGHLine('H1', server.h1, '1')}\n`;
-  txt += `${amneziaWGHLine('H2', server.h2, '2')}\n`;
-  txt += `${amneziaWGHLine('H3', server.h3, '3')}\n`;
-  txt += `${amneziaWGHLine('H4', server.h4, '4')}\n`;
-  // Per field: a descriptor this client's engine cannot parse costs it the
-  // whole file, and one blank value used to be enough to do that.
-  for (const [key, value] of [
+  if (dns.length > 0) lines.push(`DNS = ${dns.join(', ')}`);
+  lines.push(`MTU = ${effectiveMtu(server.mtu, server.s4)}`);
+  lines.push(`Jc = ${server.jc}`, `Jmin = ${server.jmin}`, `Jmax = ${server.jmax}`);
+  // LUCX-HOOK: zero S is "do not pad" — the line stays in the .conf even
+  // when 0, or the client pads to its own default.
+  lines.push(`S1 = ${server.s1}`, `S2 = ${server.s2}`, `S3 = ${server.s3}`, `S4 = ${server.s4}`);
+  lines.push(amneziaWGHLine('H1', server.h1, '1'), amneziaWGHLine('H2', server.h2, '2'));
+  lines.push(amneziaWGHLine('H3', server.h3, '3'), amneziaWGHLine('H4', server.h4, '4'));
+  // LUCX-HOOK: per field — a descriptor this client's engine cannot parse
+  // costs it the whole file, so each value goes through the portable filter.
+  const portableFields: Array<[string, string | undefined]> = [
     ['I1', server.i1],
     ['I2', server.i2],
     ['I3', server.i3],
     ['I4', server.i4],
     ['I5', server.i5],
-  ] as Array<[string, string | undefined]>) {
-    if (awgPortableIField(value)) txt += `${key} = ${(value ?? '').trim()}\n`;
+  ];
+  for (const [key, value] of portableFields) {
+    if (awgPortableIField(value)) lines.push(`${key} = ${(value ?? '').trim()}`);
   }
   const optional31: Array<[string, string | undefined]> = [
     ['HeaderProtectionKey', server.headerProtectionKey],
@@ -1089,25 +1177,25 @@ export function genAmneziaWGConfig(input: GenAmneziaWGLinkInput): string {
     ['MaxHandshakeAttempts', server.maxHandshakeAttempts],
   ];
   for (const [key, value] of optional31) {
-    if (value && value.trim() !== '') txt += `${key} = ${value}\n`;
+    if (value && value.trim() !== '') lines.push(`${key} = ${value}`);
   }
-  if (server.randomTrailers) txt += `RandomTrailers = on\n`;
-  if (server.disableCookies) txt += `DisableCookies = on\n`;
+  if (server.randomTrailers) lines.push('RandomTrailers = on');
+  if (server.disableCookies) lines.push('DisableCookies = on');
   // Peer field order follows wg-quick(8) and the panel's other two AmneziaWG
   // emitters (amneziaWGConfigText in Go, buildAmneziaWGClientConfig); all three
   // are independent implementations and must not drift apart.
-  txt += `\n# ${remark}\n`;
-  txt += `[Peer]\n`;
-  txt += `PublicKey = ${server.publicKey ?? ''}\n`;
+  lines.push('', `# ${remark}`, '[Peer]', `PublicKey = ${server.publicKey ?? ''}`);
   if (client.preSharedKey && client.preSharedKey.length > 0) {
-    txt += `PresharedKey = ${client.preSharedKey}\n`;
+    lines.push(`PresharedKey = ${client.preSharedKey}`);
   }
-  txt += `AllowedIPs = 0.0.0.0/0, ::/0\n`;
-  txt += `Endpoint = ${address}:${port}`;
-  if (typeof client.keepAlive === 'number' && client.keepAlive > 0) {
-    txt += `\nPersistentKeepalive = ${client.keepAlive}`;
+  lines.push('AllowedIPs = 0.0.0.0/0, ::/0', `Endpoint = ${address}:${port}`);
+  if (typeof client.keepAlive === 'string') {
+    if (!AmneziaWGKeepAliveRangeSchema.safeParse(client.keepAlive).success) return '';
+    lines.push(`PersistentKeepalive = ${client.keepAlive}`);
+  } else if (typeof client.keepAlive === 'number' && client.keepAlive > 0) {
+    lines.push(`PersistentKeepalive = ${client.keepAlive}`);
   }
-  return txt;
+  return joinConfLines(lines);
 }
 
 export interface GenAmneziaWGFanoutInput {
@@ -1117,44 +1205,43 @@ export interface GenAmneziaWGFanoutInput {
   fallbackHostname: string;
 }
 
-export function genAmneziaWGLinks(input: GenAmneziaWGFanoutInput): string {
+function amneziaWGFanout(
+  input: GenAmneziaWGFanoutInput,
+  render: (input: GenAmneziaWGLinkInput) => string,
+): string[][] {
   const { inbound, remark = '', hostOverride = '', fallbackHostname } = input;
-  if (inbound.protocol !== 'amneziawg') return '';
-  const addr = resolveAddr(inbound, hostOverride, fallbackHostname);
-  const sep = '-';
+  if (inbound.protocol !== 'amneziawg') return [];
+  const endpoints = tunnelEndpoints(inbound, resolveAddr(inbound, hostOverride, fallbackHostname));
   const settings = inbound.settings as AmneziawgInboundSettings;
   const clients = settings.clients ?? [];
-  return clients
-    .map((c, i) =>
-      genAmneziaWGLink({
+  return clients.map((c, i) =>
+    endpoints.map((e) =>
+      render({
         settings,
-        address: addr,
-        port: inbound.port,
-        remark: `${remark}${sep}${i + 1}${wgPeerCommentSuffix(c)}`,
+        address: e.address,
+        port: e.port,
+        remark: tunnelPeerRemark(remark, e.remark, i, c),
         peerIndex: i,
       }),
-    )
-    .join('\r\n');
+    ),
+  );
+}
+
+// Per-peer lists with one entry per advertised endpoint (Host), peer-major.
+export function genAmneziaWGPeerLinks(input: GenAmneziaWGFanoutInput): string[][] {
+  return amneziaWGFanout(input, genAmneziaWGLink);
+}
+
+export function genAmneziaWGPeerConfigs(input: GenAmneziaWGFanoutInput): string[][] {
+  return amneziaWGFanout(input, genAmneziaWGConfig);
+}
+
+export function genAmneziaWGLinks(input: GenAmneziaWGFanoutInput): string {
+  return genAmneziaWGPeerLinks(input).flat().join('\r\n');
 }
 
 export function genAmneziaWGConfigs(input: GenAmneziaWGFanoutInput): string {
-  const { inbound, remark = '', hostOverride = '', fallbackHostname } = input;
-  if (inbound.protocol !== 'amneziawg') return '';
-  const addr = resolveAddr(inbound, hostOverride, fallbackHostname);
-  const sep = '-';
-  const settings = inbound.settings as AmneziawgInboundSettings;
-  const clients = settings.clients ?? [];
-  return clients
-    .map((c, i) =>
-      genAmneziaWGConfig({
-        settings,
-        address: addr,
-        port: inbound.port,
-        remark: `${remark}${sep}${i + 1}${wgPeerCommentSuffix(c)}`,
-        peerIndex: i,
-      }),
-    )
-    .join('\r\n');
+  return genAmneziaWGPeerConfigs(input).flat().join('\r\n');
 }
 
 export function wireguardConfigFromLink(link: string, fallbackRemark = ''): string {
@@ -1214,10 +1301,12 @@ export function wireguardConfigFromLink(link: string, fallbackRemark = ''): stri
   if (psk) lines.push(`PresharedKey = ${psk}`);
   lines.push(`AllowedIPs = ${allowedIPs}`, `Endpoint = ${endpoint}`);
   {
+    // LUCX-HOOK: AWG3 ranges survive the keepalive; joinConfLines rejects
+    // values that carry line breaks (injection guard).
     const ka = awgTimerEmit(keepAlive);
     if (ka) lines.push(`PersistentKeepalive = ${ka}`);
   }
-  return lines.join('\n');
+  return joinConfLines(lines);
 }
 
 // Base64url decode (RFC 4648 §5) -- recovers a legacy plain-.conf vpn://
@@ -1243,7 +1332,8 @@ export function amneziawgConfigFromLink(link: string): string {
     // LUCX-HOOK: LucX vpn:// is qCompress(JSON); never UTF-8 decode the envelope.
     if (isQCompress(bytesFromBase64Url(trimmed.slice('vpn://'.length)))) return '';
     // END LUCX-HOOK
-    return fromBase64Url(trimmed.slice('vpn://'.length));
+    const conf = fromBase64Url(trimmed.slice('vpn://'.length));
+    return hasWgQuickHook(conf) ? '' : conf;
   } catch {
     return '';
   }
@@ -1367,11 +1457,8 @@ export function preferPublicHost(browserHost: string, publicHost: string): strin
   return publicHost && isLoopbackHost(browserHost) ? publicHost : browserHost;
 }
 
-// Returns the client array for protocols that have one. SS returns its
-// clients only in 2022-blake3 multi-user mode (matches the legacy
-// `this.clients` getter, which used isSSMultiUser to gate). Returns null
-// for SS single-user, http, mixed, tunnel, wireguard, hysteria2-without-
-// clients, and any protocol without a clients array.
+// Returns the client array for protocols that have one; null for http, mixed,
+// tunnel, wireguard, hysteria2-without-clients, and any protocol without one.
 type ClientShape = {
   id?: string;
   uuid?: string;
@@ -1404,10 +1491,8 @@ export function getInboundClients(inbound: Inbound): ClientShape[] | null {
       return (inbound.settings.clients ?? []) as ClientShape[];
     case 'tuic':
       return (inbound.settings.clients ?? []) as ClientShape[];
-    case 'shadowsocks': {
-      const isMultiUser = inbound.settings.method !== '2022-blake3-chacha20-poly1305';
-      return isMultiUser ? ((inbound.settings.clients ?? []) as ClientShape[]) : null;
-    }
+    case 'shadowsocks':
+      return (inbound.settings.clients ?? []) as ClientShape[];
     default:
       return null;
   }
@@ -1421,6 +1506,11 @@ export interface GenLinkInput {
   remark?: string;
   client: ClientShape;
   externalProxy?: ExternalProxyEntry | null;
+}
+
+// XDRIVE has no link format; a link carrying its storage secrets would leak them.
+function hasNoLinkFormat(inbound: Inbound): boolean {
+  return inbound.streamSettings?.network === 'xdrive';
 }
 
 // Per-protocol dispatcher matching the legacy `genLink` switch. Returns
@@ -1437,6 +1527,7 @@ export function genLink(input: GenLinkInput): string {
     client,
     externalProxy = null,
   } = input;
+  if (hasNoLinkFormat(inbound)) return '';
   switch (inbound.protocol) {
     case 'vmess':
       return genVmessLink({
@@ -1461,18 +1552,16 @@ export function genLink(input: GenLinkInput): string {
         flow: client.flow,
         externalProxy,
       });
-    case 'shadowsocks': {
-      const isMultiUser = inbound.settings.method !== '2022-blake3-chacha20-poly1305';
+    case 'shadowsocks':
       return genShadowsocksLink({
         inbound,
         address,
         port,
         forceTls,
         remark,
-        clientPassword: isMultiUser ? (client.password ?? '') : '',
+        clientPassword: client.password ?? '',
         externalProxy,
       });
-    }
     case 'trojan':
       return genTrojanLink({
         inbound,
@@ -1509,6 +1598,10 @@ export function genLink(input: GenLinkInput): string {
       return genQwdttLink({ inbound, address, remark });
     case 'csqtt':
       return genCsqttLink({ inbound, address });
+    case 'masterdns': // LUCX-HOOK: MasterDNSVPN client-config wrapper
+      return genMasterdnsLink({ inbound });
+    case 'openflux':
+      return genOpenfluxLink({ inbound, address, remark });
     case 'anytls':
       return genAnytlsLink({ inbound, address, remark });
     case 'tproxy':
@@ -1550,7 +1643,10 @@ export function genAllLinks(input: GenAllLinksInput): GenAllLinksEntry[] {
   if (!externals || externals.length === 0) {
     const r = composeRemark('');
     const link = genLink({ inbound, address: addr, port, forceTls: 'same', remark: r, client });
-    return link ? [{ remark: r, link }] : [];
+    // XDRIVE keeps the empty entry (no share URI). Other empty links stay dropped
+    // so a sidecar with no URI does not emit a blank QR row (lucx.109).
+    if (!link && !hasNoLinkFormat(inbound)) return [];
+    return [{ remark: r, link }];
   }
   return externals.map((ep) => {
     const r = composeRemark(ep.remark);
@@ -1597,6 +1693,7 @@ export function genInboundLinks(input: GenInboundLinksInput): string {
     hostAwgSupport,
     // END LUCX-HOOK
   } = input;
+  if (hasNoLinkFormat(inbound)) return '';
   const addr = resolveAddr(inbound, hostOverride, fallbackHostname);
   const clients = getInboundClients(inbound);
   if (clients) {
@@ -1639,6 +1736,12 @@ export function genInboundLinks(input: GenInboundLinksInput): string {
   }
   if (inbound.protocol === 'csqtt') {
     return genCsqttLink({ inbound, address: addr });
+  }
+  if (inbound.protocol === 'masterdns') {
+    return genMasterdnsLink({ inbound });
+  }
+  if (inbound.protocol === 'openflux') {
+    return genOpenfluxLink({ inbound, address: addr, remark });
   }
   if (inbound.protocol === 'olcrtc') {
     return genOlcrtcLink({ inbound, remark });
@@ -1693,9 +1796,55 @@ export function genAnytlsLink(input: GenAnytlsLinkInput): string {
   return `anytls://${encodeURIComponent(pass)}@${hostPort}/?sni=${encodeURIComponent(sni)}${frag}`;
 }
 
+export function genOpenfluxLink(input: {
+  inbound: Inbound;
+  address?: string;
+  remark?: string;
+}): string {
+  if (input.inbound.protocol !== 'openflux') return '';
+  const s = input.inbound.settings as {
+    secret?: string;
+    shareHost?: string;
+    yandexUrl?: string;
+    mailruUrl?: string;
+    cupsUrl?: string;
+    vyandexUrl?: string;
+    boardsUrl?: string;
+    telemostUrl?: string;
+    avitoUrl?: string;
+  };
+  const host = (s.shareHost || input.address || '').trim();
+  return encodeOpenfluxLink({
+    secret: s.secret || '',
+    host,
+    port: input.inbound.port,
+    remark: input.remark || input.inbound.remark,
+    yandexUrl: (s.yandexUrl || '').trim(),
+    mailruUrl: (s.mailruUrl || '').trim(),
+    cupsUrl: (s.cupsUrl || '').trim(),
+    // LUCX-HOOK (#148): carriers shareable since core v0.13.0.
+    vyandexUrl: (s.vyandexUrl || '').trim(),
+    boardsUrl: (s.boardsUrl || '').trim(),
+    telemostUrl: (s.telemostUrl || '').trim(),
+    avitoUrl: (s.avitoUrl || '').trim(),
+  });
+}
+
 export interface GenCsqttLinkInput {
   inbound: Inbound;
   address?: string;
+}
+
+// amurcanov/csqtt v2.5.0 encrypts every share link: key = SHA256(seed),
+// IV = HMAC-SHA256(key, payload)[:12] (deterministic), AES-256-GCM,
+// output = csqtt:// + base64url(IV || ciphertext || tag) — web_panel.rs.
+const CSQTT_CIPHER_SEED = 'csqtt-chiper-key';
+const csqttCipherKey = sha256(utf8ToBytes(CSQTT_CIPHER_SEED));
+
+function encryptCsqttLink(payload: string): string {
+  const iv = hmac(sha256, csqttCipherKey, utf8ToBytes(payload)).slice(0, 12);
+  const sealed = gcm(csqttCipherKey, iv).encrypt(utf8ToBytes(payload));
+  return `csqtt://${toBase64Url(concatBytes(iv, sealed))}`;
 }
 
 export function genCsqttLink(input: GenCsqttLinkInput): string {
@@ -1722,19 +1871,16 @@ export function genCsqttLink(input: GenCsqttLinkInput): string {
     const p = Number(la.slice(la.lastIndexOf(':') + 1));
     if (Number.isFinite(p) && p > 0) port = p;
   }
+  let payload = `connect?v=2&host=${encodeURIComponent(host)}&peer=${port}&password=${encodeURIComponent(pass)}`;
   const hashes = (s.vkHashes ?? '')
     .split(/[,+\s]+/)
     .map((h) => h.trim())
     .filter(Boolean)
     .slice(0, 6);
-  const q = new URLSearchParams();
-  q.set('v', '2');
-  q.set('host', host);
-  q.set('peer', String(port));
-  q.set('password', pass);
-  const base = `csqtt://connect?${q.toString()}`;
-  if (!hashes.length) return base;
-  return `${base}&hashes=${hashes.map((h) => encodeURIComponent(h)).join('+')}`;
+  if (hashes.length) {
+    payload += `&hashes=${hashes.map((h) => encodeURIComponent(h)).join('+')}`;
+  }
+  return encryptCsqttLink(payload);
 }
 
 export function genQwdttLink(input: GenQwdttLinkInput): string {
@@ -1838,46 +1984,68 @@ function wgRenderPeers(settings: WireguardInboundSettings): WireguardInboundPeer
   return settings.peers;
 }
 
-export function genWireguardLinks(input: GenWireguardFanoutInput): string {
+// Hosts reach wireguard/amneziawg as externalProxy entries (withHostEndpoints);
+// with none, every peer is advertised on the inbound's own address.
+function tunnelEndpoints(
+  inbound: Inbound,
+  addr: string,
+): Array<{ address: string; port: number; remark: string }> {
+  const externals = inbound.streamSettings?.externalProxy;
+  if (Array.isArray(externals) && externals.length > 0) {
+    return externals.map((ep) => ({ address: ep.dest, port: ep.port, remark: ep.remark ?? '' }));
+  }
+  return [{ address: addr, port: inbound.port, remark: '' }];
+}
+
+function tunnelPeerRemark(
+  remark: string,
+  endpointRemark: string,
+  index: number,
+  peer: unknown,
+): string {
+  const base = [remark, endpointRemark].filter((x) => x.length > 0).join('-');
+  return `${base}-${index + 1}${wgPeerCommentSuffix(peer)}`;
+}
+
+function wireguardFanout(
+  input: GenWireguardFanoutInput,
+  render: (input: GenWireguardLinkInput) => string,
+): string[][] {
   const { inbound, remark = '', hostOverride = '', fallbackHostname } = input;
-  if (inbound.protocol !== 'wireguard') return '';
-  const addr = resolveAddr(inbound, hostOverride, fallbackHostname);
-  const sep = '-';
+  if (inbound.protocol !== 'wireguard') return [];
+  const endpoints = tunnelEndpoints(inbound, resolveAddr(inbound, hostOverride, fallbackHostname));
   const baseSettings = inbound.settings as WireguardInboundSettings;
   const peers = wgRenderPeers(baseSettings);
   const settings: WireguardInboundSettings = { ...baseSettings, peers };
-  return peers
-    .map((p, i) =>
-      genWireguardLink({
+  return peers.map((p, i) =>
+    endpoints.map((e) =>
+      render({
         settings,
-        address: addr,
-        port: inbound.port,
-        remark: `${remark}${sep}${i + 1}${wgPeerCommentSuffix(p)}`,
+        address: e.address,
+        port: e.port,
+        remark: tunnelPeerRemark(remark, e.remark, i, p),
         peerIndex: i,
+        finalmask: inbound.streamSettings?.finalmask,
       }),
-    )
-    .join('\r\n');
+    ),
+  );
+}
+
+// Per-peer lists with one entry per advertised endpoint (Host), peer-major.
+export function genWireguardPeerLinks(input: GenWireguardFanoutInput): string[][] {
+  return wireguardFanout(input, genWireguardLink);
+}
+
+export function genWireguardPeerConfigs(input: GenWireguardFanoutInput): string[][] {
+  return wireguardFanout(input, genWireguardConfig);
+}
+
+export function genWireguardLinks(input: GenWireguardFanoutInput): string {
+  return genWireguardPeerLinks(input).flat().join('\r\n');
 }
 
 export function genWireguardConfigs(input: GenWireguardFanoutInput): string {
-  const { inbound, remark = '', hostOverride = '', fallbackHostname } = input;
-  if (inbound.protocol !== 'wireguard') return '';
-  const addr = resolveAddr(inbound, hostOverride, fallbackHostname);
-  const sep = '-';
-  const baseSettings = inbound.settings as WireguardInboundSettings;
-  const peers = wgRenderPeers(baseSettings);
-  const settings: WireguardInboundSettings = { ...baseSettings, peers };
-  return peers
-    .map((p, i) =>
-      genWireguardConfig({
-        settings,
-        address: addr,
-        port: inbound.port,
-        remark: `${remark}${sep}${i + 1}${wgPeerCommentSuffix(p)}`,
-        peerIndex: i,
-      }),
-    )
-    .join('\r\n');
+  return genWireguardPeerConfigs(input).flat().join('\r\n');
 }
 
 // Peer comments (#5168) are panel-side annotations; when present they ride
@@ -2196,9 +2364,13 @@ export function genAwgConfigs(input: GenInboundLinksInput): string {
 }
 // END LUCX-HOOK
 
+// Only the post-quantum key payloads outgrow a QR; the REALITY ML-KEM hint and the
+// mlkem768x25519plus prefix of an X25519-authenticated encryption do not (#6730).
 export function isPostQuantumLink(link: string): boolean {
-  if (/[?&]pqv=/.test(link)) return true;
-  if (link.includes('mlkem768') || link.includes('mldsa65')) return true;
-  if (link.includes('ML-KEM-768')) return true;
-  return false;
+  const withoutRemark = link.split('#', 1)[0];
+  const queryStart = withoutRemark.indexOf('?');
+  if (queryStart < 0) return false;
+  const params = new URLSearchParams(withoutRemark.slice(queryStart + 1));
+  if (params.get('pqv')) return true;
+  return vlessEncryptionAuthKind(params.get('encryption') ?? '')?.startsWith('mlkem768') ?? false;
 }

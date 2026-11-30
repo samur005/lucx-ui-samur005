@@ -4,6 +4,10 @@ import { generateAwgObfuscation } from '@/lib/xray/amneziawg-obfuscation';
 import type { AmneziawgInboundSettings } from '@/schemas/protocols/inbound/amneziawg';
 import type { HttpInboundSettings } from '@/schemas/protocols/inbound/http';
 import type { HysteriaClient, HysteriaInboundSettings } from '@/schemas/protocols/inbound/hysteria';
+import {
+  MASQUE_DEFAULT_ADDRESS_POOL,
+  type MasqueInboundSettings,
+} from '@/schemas/protocols/inbound/masque';
 import type { MixedInboundSettings } from '@/schemas/protocols/inbound/mixed';
 import type { MtprotoClient, MtprotoInboundSettings } from '@/schemas/protocols/inbound/mtproto';
 import type { AwgInboundSettings } from '@/schemas/protocols/inbound/awg'; // LUCX-HOOK: AWG
@@ -11,9 +15,13 @@ import type { NaiveInboundSettings } from '@/schemas/protocols/inbound/naive'; /
 import type { OlcrtcInboundSettings } from '@/schemas/protocols/inbound/olcrtc';
 import type { QwdttInboundSettings } from '@/schemas/protocols/inbound/qwdtt';
 import type { CsqttInboundSettings } from '@/schemas/protocols/inbound/csqtt';
+import type { MasterdnsInboundSettings } from '@/schemas/protocols/inbound/masterdns';
+import type { AivpnInboundSettings } from '@/schemas/protocols/inbound/aivpn'; // LUCX-HOOK: AIVPN (settings type)
+import type { OpenfluxInboundSettings } from '@/schemas/protocols/inbound/openflux';
 import type { MieruInboundSettings } from '@/schemas/protocols/inbound/mieru';
 import type { TrustTunnelInboundSettings } from '@/schemas/protocols/inbound/trusttunnel';
 import type { AnytlsInboundSettings } from '@/schemas/protocols/inbound/anytls';
+import type { WgosocksInboundSettings } from '@/schemas/protocols/inbound/wgosocks'; // LUCX-HOOK: wgobfs SOCKS5-exit
 import type { TproxyInboundSettings } from '@/schemas/protocols/inbound/tproxy';
 import type { CoverInboundSettings } from '@/schemas/protocols/inbound/cover';
 import type { GatewayInboundSettings } from '@/schemas/protocols/inbound/gateway';
@@ -290,6 +298,10 @@ export function createDefaultOlcrtcInboundSettings(): OlcrtcInboundSettings {
     cryptoKey: '',
     transport: 'datachannel',
     dns: '8.8.8.8:53',
+    iceLocalIp: '',
+    dtlsProfile: '',
+    udpEnabled: false,
+    udpMaxFlows: 0,
     vp8Fps: 60,
     vp8Batch: 64,
     seiFps: 30,
@@ -307,6 +319,45 @@ export function createDefaultOlcrtcInboundSettings(): OlcrtcInboundSettings {
   };
 }
 
+export function createDefaultOpenfluxInboundSettings(): OpenfluxInboundSettings {
+  return {
+    secret: '',
+    shareHost: '',
+    yandexUrl: '',
+    mailruUrl: '',
+    cupsUrl: '',
+    vyandexUrl: '',
+    boardsUrl: '',
+    telemostUrl: '',
+    avitoUrl: '',
+  };
+}
+
+export function createDefaultMasterdnsInboundSettings(): MasterdnsInboundSettings {
+  return {
+    domains: '',
+    secret: '',
+    encryption: 2,
+    resolvers: '',
+    routeThroughXray: false,
+    outboundTag: '',
+  };
+}
+
+// LUCX-HOOK: AIVPN — subnet/paths default on the backend (id-derived).
+export function createDefaultAivpnInboundSettings(): AivpnInboundSettings {
+  return {
+    listenHost: '0.0.0.0',
+    subnet: '',
+    serverIp: '',
+    tunName: '',
+    mtu: 0,
+    ipv6: false,
+    ipv6Prefix: '',
+    extraArgs: '',
+  };
+}
+
 export function createDefaultCsqttInboundSettings(): CsqttInboundSettings {
   return {
     listenAddr: '0.0.0.0:46000',
@@ -314,6 +365,8 @@ export function createDefaultCsqttInboundSettings(): CsqttInboundSettings {
     deviceId: '',
     subHost: '',
     vkHashes: '',
+    vkTokenInLink: false,
+    memberGroup: '',
     routeThroughXray: false,
     outboundTag: '',
   };
@@ -358,6 +411,21 @@ export function createDefaultAnytlsInboundSettings(): AnytlsInboundSettings {
     routeThroughXray: false,
     outboundTag: '',
     clients: [],
+    fallback: '',
+  };
+}
+
+export function createDefaultWgosocksInboundSettings(): WgosocksInboundSettings {
+  return {
+    key: '',
+    masking: 'MEDIA',
+    mediaSsrc: '',
+    mediaPt: 0,
+    mediaClock: 0,
+    maxDummy: 4,
+    idleTimeout: 300,
+    maxClients: 1024,
+    clients: [],
   };
 }
 
@@ -374,6 +442,8 @@ export function createDefaultCoverInboundSettings(): CoverInboundSettings {
     certFile: '',
     keyFile: '',
     routes: [],
+    localPort: 0,
+    loginPage: false,
   };
 }
 
@@ -382,6 +452,7 @@ export function createDefaultTproxyInboundSettings(): TproxyInboundSettings {
     port: 443,
     hostname: '',
     secret: '',
+    backend: 'legacy',
     siteSource: 'zip',
     siteDir: '',
     siteUpstream: '',
@@ -408,6 +479,10 @@ export function createDefaultTrustTunnelInboundSettings(): TrustTunnelInboundSet
     outboundTag: '',
     listenPreset: 'fast',
     clientRandomPrefix: '',
+    clientRandomAuthKey: '',
+    siteUpstream: '',
+    authFailureStatus: 0,
+    shareTcpWithQuic: true,
     clients: [],
   };
 }
@@ -562,6 +637,7 @@ export function createDefaultAmneziawgInboundSettings(): AmneziawgInboundSetting
       primaryDns: '8.8.8.8',
       secondaryDns: '8.8.4.4',
       externalInterface: '',
+      kernelMode: false,
       ipv6Enabled: false,
       ipv6Subnet: '',
       ipv6ExternalInterface: '',
@@ -569,6 +645,10 @@ export function createDefaultAmneziawgInboundSettings(): AmneziawgInboundSetting
     },
     clients: [],
   };
+}
+
+export function createDefaultMasqueInboundSettings(): MasqueInboundSettings {
+  return { clients: [], address: [...MASQUE_DEFAULT_ADDRESS_POOL] };
 }
 
 export function createDefaultTuicInboundSettings(): TuicInboundSettings {
@@ -614,12 +694,17 @@ export type AnyInboundSettings =
   | OlcrtcInboundSettings
   | QwdttInboundSettings
   | CsqttInboundSettings
+  | MasterdnsInboundSettings
+  | AivpnInboundSettings // LUCX-HOOK: AIVPN
+  | OpenfluxInboundSettings
   | MieruInboundSettings
   | TrustTunnelInboundSettings
   | AnytlsInboundSettings
+  | WgosocksInboundSettings // LUCX-HOOK: wgobfs SOCKS5-exit
   | TproxyInboundSettings
   | CoverInboundSettings
-  | GatewayInboundSettings;
+  | GatewayInboundSettings
+  | MasqueInboundSettings;
 
 export function createDefaultInboundSettings(protocol: string): AnyInboundSettings | null {
   switch (protocol) {
@@ -659,6 +744,12 @@ export function createDefaultInboundSettings(protocol: string): AnyInboundSettin
       return createDefaultQwdttInboundSettings();
     case 'csqtt':
       return createDefaultCsqttInboundSettings();
+    case 'masterdns':
+      return createDefaultMasterdnsInboundSettings();
+    case 'aivpn': // LUCX-HOOK: AIVPN
+      return createDefaultAivpnInboundSettings();
+    case 'openflux':
+      return createDefaultOpenfluxInboundSettings();
     case 'mieru':
       return createDefaultMieruInboundSettings();
     case 'trusttunnel':
@@ -671,6 +762,10 @@ export function createDefaultInboundSettings(protocol: string): AnyInboundSettin
       return createDefaultCoverInboundSettings();
     case 'gateway':
       return createDefaultGatewayInboundSettings();
+    case 'wgosocks':
+      return createDefaultWgosocksInboundSettings(); // LUCX-HOOK: wgobfs SOCKS5-exit
+    case 'masque':
+      return createDefaultMasqueInboundSettings();
     default:
       return null;
   }

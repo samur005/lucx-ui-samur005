@@ -77,20 +77,33 @@ function classKey(cls: string): string {
   return '';
 }
 
-function sniClash(rows: PreviewRow[], chosen: number[]): string {
-  const seen = new Set<string>();
+function sniClash(rows: PreviewRow[], chosen: number[], steal: number[], coverOn: boolean): string {
+  const bySni = new Map<string, PreviewRow[]>();
   for (const r of rows) {
     if (!chosen.includes(r.inboundId) || r.class === 'skip') continue;
     const sni = r.sni.trim().toLowerCase();
     if (!sni) continue;
-    if (seen.has(sni)) return sni;
-    seen.add(sni);
+    const held = bySni.get(sni) ?? [];
+    held.push(r);
+    bySni.set(sni, held);
+  }
+  for (const [sni, held] of bySni) {
+    if (held.length < 2) continue;
+    // Issue #171: one REALITY row + one site-front row sharing the node's own
+    // name is a legal layout when the REALITY row steals from the site — the
+    // mux routes the name to Xray and failed handshakes fall back to the site.
+    const selfSni =
+      held.length === 2 &&
+      held.some((r) => r.sniLocked && (steal.includes(r.inboundId) || (r.stealDest && coverOn))) &&
+      held.some((r) => r.class === 'caddy');
+    if (!selfSni) return sni;
   }
   return '';
 }
 
 export default function MaskingPage() {
   const { t } = useTranslation();
+  const [messageApi, messageContextHolder] = message.useMessage();
   const { isDark, isUltra, antdThemeConfig } = useTheme();
   const { isMobile } = useMediaQuery();
   const queryClient = useQueryClient();
@@ -174,10 +187,10 @@ export default function MaskingPage() {
     ...r,
     sni: sniEdits[r.inboundId] ?? r.sni,
   }));
-  const clash = sniClash(shown, chosen);
   const coverOn = behind.some(
     (r) => (r.protocol === 'cover' || r.protocol === 'tproxy') && chosen.includes(r.inboundId),
   );
+  const clash = sniClash(shown, chosen, steal, coverOn);
   const httpFront = behind.some(
     (r) => (r.protocol === 'cover' || r.protocol === 'tproxy') && chosen.includes(r.inboundId),
   );
@@ -205,7 +218,7 @@ export default function MaskingPage() {
         JSON_HEADERS,
       );
       if (!msg?.success) throw new Error(msg?.msg);
-      void message.success(t('pages.masking.applied'));
+      void messageApi.success(t('pages.masking.applied'));
       if (hidePanel && host) {
         await PromiseUtil.sleep(1500);
         window.location.replace(maskingPanelURL(host, 443, true, window.X_UI_BASE_PATH || '/'));
@@ -214,7 +227,7 @@ export default function MaskingPage() {
       await queryClient.invalidateQueries({ queryKey: keys.inbounds.root() });
       await previewQuery.refetch();
     } catch (e) {
-      void message.error(e instanceof Error ? e.message : String(e));
+      void messageApi.error(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -234,7 +247,7 @@ export default function MaskingPage() {
         JSON_HEADERS,
       );
       if (!msg?.success) throw new Error(msg?.msg);
-      void message.success(t('pages.masking.reverted'));
+      void messageApi.success(t('pages.masking.reverted'));
       if (bounce && bouncePort > 0) {
         await PromiseUtil.sleep(1500);
         window.location.replace(
@@ -253,7 +266,7 @@ export default function MaskingPage() {
       await queryClient.invalidateQueries({ queryKey: keys.inbounds.root() });
       await previewQuery.refetch();
     } catch (e) {
-      void message.error(e instanceof Error ? e.message : String(e));
+      void messageApi.error(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -267,7 +280,7 @@ export default function MaskingPage() {
       await queryClient.invalidateQueries({ queryKey: keys.inbounds.root() });
       await slimQuery.refetch();
     } catch (e) {
-      void message.error(e instanceof Error ? e.message : String(e));
+      void messageApi.error(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
@@ -595,11 +608,12 @@ export default function MaskingPage() {
 
   return (
     <ConfigProvider theme={antdThemeConfig}>
+      {messageContextHolder}
       <Layout className={pageClass}>
         <AppSidebar />
         <Layout className="content-shell">
           <Layout.Content id="content-layout" className="content-area">
-            <Spin spinning={!ready} delay={200} size="large">
+            <Spin aria-live="off" spinning={!ready} delay={200} size="large">
               {ready ? body : <div className="loading-spacer" />}
             </Spin>
           </Layout.Content>

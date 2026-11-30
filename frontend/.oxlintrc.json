@@ -9,7 +9,10 @@
     "jsx-a11y"
   ],
   "jsPlugins": [
-    "./tools/oxlint/input-number-guard.mjs"
+    "./tools/oxlint/input-number-guard.mjs",
+    "./tools/oxlint/control-label-guard.mjs",
+    "./tools/oxlint/icon-a11y-guard.mjs",
+    "./tools/oxlint/antd-a11y-guard.mjs"
   ],
   "categories": {
     "correctness": "error"
@@ -48,7 +51,11 @@
     "react-hooks/exhaustive-deps": "error",
     "jsx-a11y/no-autofocus": "off",
     "input-number/no-synthetic-clear": "off",
-    "jsx-a11y/prefer-tag-over-role": "off"
+    "jsx-a11y/prefer-tag-over-role": "off",
+    "control-label/has-name": "off",
+    "antd-icon/explicit-a11y": "off",
+    "antd-a11y/spin-content-not-live": "off",
+    "antd-a11y/select-tag-remove": "off"
   },
   "overrides": [
     {
@@ -70,6 +77,29 @@
     },
     {
       "files": [
+        "src/**/*.tsx"
+      ],
+      "rules": {
+        "control-label/has-name": "error",
+        "antd-icon/explicit-a11y": "error",
+        "antd-a11y/spin-content-not-live": "error",
+        "antd-a11y/select-tag-remove": "error"
+      }
+    },
+    {
+      "files": [
+        "src/**/*.stories.tsx",
+        "src/test/**"
+      ],
+      "rules": {
+        "control-label/has-name": "off",
+        "antd-icon/explicit-a11y": "off",
+        "antd-a11y/spin-content-not-live": "off",
+        "antd-a11y/select-tag-remove": "off"
+      }
+    },
+    {
+      "files": [
         "src/pages/xray/awg-outbounds/**",
         "src/pages/xray/sidecar-outbounds/**",
         "src/pages/inbounds/AwgImportBanner.tsx",
@@ -78,7 +108,36 @@
         "src/pages/clients/ClientInfoModal.tsx"
       ],
       "rules": {
+        "react/set-state-in-effect": "off",
+        "react/preserve-manual-memoization": "off"
+      }
+    },
+    {
+      "files": [
+        "src/pages/xray/routing/RuleFormModal.tsx"
+      ],
+      "rules": {
         "react/set-state-in-effect": "off"
+      }
+    },
+    {
+      "files": [
+        "src/pages/login/LoginPage.tsx",
+        "src/pages/clients/**",
+        "src/pages/inbounds/form/**",
+        "src/pages/inbounds/list/**",
+        "src/pages/inbounds/qr/**",
+        "src/pages/index/**",
+        "src/pages/masking/**",
+        "src/pages/settings/**",
+        "src/pages/sub/**",
+        "src/pages/tunnels/**",
+        "src/pages/xray/awg-outbounds/**",
+        "src/pages/xray/sidecar-outbounds/**"
+      ],
+      "rules": {
+        "control-label/has-name": "off",
+        "antd-icon/explicit-a11y": "off"
       }
     }
   ]

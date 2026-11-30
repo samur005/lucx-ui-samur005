@@ -44,6 +44,8 @@ import { tunnelsApi } from '@/api/tunnels';
 import { FormField, useZodForm } from '@/components/form/rhf';
 import { OlcrtcConfigSchema, type OlcrtcConfig, type OlcrtcStatus } from '@/schemas/tunnel';
 
+import { OlcrtcWbPanel } from './OlcrtcWbPanel';
+
 type ProbeState = 'running' | 'stopped';
 
 function probeState(status: OlcrtcStatus | undefined): ProbeState {
@@ -86,13 +88,17 @@ export function OlcrtcCard() {
 
   useEffect(() => {
     const allowed =
-      provider === 'telemost'
-        ? ['vp8channel', 'videochannel']
-        : provider === 'wbstream'
-          ? ['vp8channel', 'seichannel', 'videochannel']
-          : ['datachannel', 'vp8channel', 'seichannel', 'videochannel'];
+      provider === 'salutejazz'
+        ? ['datachannel']
+        : provider === 'telemost' || provider === 'vkcalls' || provider === 'mtslink'
+          ? ['vp8channel', 'videochannel']
+          : provider === 'wbstream'
+            ? ['vp8channel', 'seichannel', 'videochannel']
+            : ['datachannel', 'vp8channel', 'seichannel', 'videochannel'];
     if (!transport || allowed.includes(transport)) return;
-    form.setValue('transport', 'vp8channel', { shouldDirty: true });
+    form.setValue('transport', allowed.includes('vp8channel') ? 'vp8channel' : 'datachannel', {
+      shouldDirty: true,
+    });
   }, [provider, transport, form]);
 
   const [logsOpen, setLogsOpen] = useState(false);
@@ -175,23 +181,25 @@ export function OlcrtcCard() {
   );
 
   const transportOptions =
-    provider === 'telemost'
-      ? [
-          { value: 'vp8channel', label: 'vp8channel' },
-          { value: 'videochannel', label: 'videochannel' },
-        ]
-      : provider === 'wbstream'
+    provider === 'salutejazz'
+      ? [{ value: 'datachannel', label: 'datachannel' }]
+      : provider === 'telemost' || provider === 'vkcalls' || provider === 'mtslink'
         ? [
             { value: 'vp8channel', label: 'vp8channel' },
-            { value: 'seichannel', label: 'seichannel' },
             { value: 'videochannel', label: 'videochannel' },
           ]
-        : [
-            { value: 'datachannel', label: 'datachannel' },
-            { value: 'vp8channel', label: 'vp8channel' },
-            { value: 'seichannel', label: 'seichannel' },
-            { value: 'videochannel', label: 'videochannel' },
-          ];
+        : provider === 'wbstream'
+          ? [
+              { value: 'vp8channel', label: 'vp8channel' },
+              { value: 'seichannel', label: 'seichannel' },
+              { value: 'videochannel', label: 'videochannel' },
+            ]
+          : [
+              { value: 'datachannel', label: 'datachannel' },
+              { value: 'vp8channel', label: 'vp8channel' },
+              { value: 'seichannel', label: 'seichannel' },
+              { value: 'videochannel', label: 'videochannel' },
+            ];
 
   return (
     <Card
@@ -229,13 +237,13 @@ export function OlcrtcCard() {
           {t('pages.tunnels.olcrtc.actions.stop')}
         </Button>
         <Button
-          icon={<ReloadOutlined />}
+          icon={<ReloadOutlined aria-hidden />}
           disabled={busy}
           onClick={() => runAction(() => tunnelsApi.olcrtcRestart())}
         >
           {t('pages.tunnels.olcrtc.actions.restart')}
         </Button>
-        <Button icon={<FileSearchOutlined />} onClick={() => void onShowLogs()}>
+        <Button icon={<FileSearchOutlined aria-hidden />} onClick={() => void onShowLogs()}>
           {t('pages.tunnels.olcrtc.logs')}
         </Button>
       </Space>
@@ -267,11 +275,14 @@ export function OlcrtcCard() {
                 return false;
               }}
             >
-              <Button icon={<UploadOutlined />} disabled={busy}>
+              <Button icon={<UploadOutlined aria-hidden />} disabled={busy}>
                 {t('pages.tunnels.olcrtc.binary.upload')}
               </Button>
             </Upload>
-            <Button icon={<CloudDownloadOutlined />} onClick={() => setDownloadOpen(true)}>
+            <Button
+              icon={<CloudDownloadOutlined aria-hidden />}
+              onClick={() => setDownloadOpen(true)}
+            >
               {t('pages.tunnels.olcrtc.binary.download')}
             </Button>
             <Popconfirm
@@ -280,7 +291,7 @@ export function OlcrtcCard() {
               cancelText={t('cancel')}
               onConfirm={() => runAction(() => tunnelsApi.olcrtcDeleteBinary())}
             >
-              <Button icon={<DeleteOutlined />} danger disabled={busy}>
+              <Button icon={<DeleteOutlined aria-hidden />} danger disabled={busy}>
                 {t('pages.tunnels.olcrtc.binary.delete')}
               </Button>
             </Popconfirm>
@@ -300,6 +311,13 @@ export function OlcrtcCard() {
         </Col>
 
         <Col xs={24} md={16}>
+          <OlcrtcWbPanel
+            onRoom={(roomId) => {
+              form.setValue('provider', 'wbstream', { shouldDirty: true });
+              form.setValue('roomId', roomId, { shouldDirty: true });
+            }}
+            onInvalidate={invalidate}
+          />
           <FormProvider {...form}>
             <Form layout="vertical" onFinish={() => void onSave()}>
               <Row gutter={16}>
@@ -325,6 +343,9 @@ export function OlcrtcCard() {
                         { value: 'jitsi', label: 'Jitsi' },
                         { value: 'telemost', label: 'Yandex Telemost' },
                         { value: 'wbstream', label: 'WB Stream' },
+                        { value: 'salutejazz', label: 'Sber SaluteJazz' },
+                        { value: 'vkcalls', label: 'VK Calls' },
+                        { value: 'mtslink', label: 'MTS Link' },
                       ]}
                     />
                   </FormField>

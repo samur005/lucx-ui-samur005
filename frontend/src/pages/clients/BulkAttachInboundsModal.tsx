@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useCoarsePointer } from '@/hooks/useCoarsePointer';
 import { Alert, Modal, Select, Typography, message } from 'antd';
 
-import { SelectAllClearButtons } from '@/components/form';
+import { SelectAllClearButtons, selectTagRender } from '@/components/form';
 import type { InboundOption } from '@/hooks/useClients';
 import { formatInboundLabel } from '@/lib/inbounds/label';
 import type { BulkAttachResult } from '@/schemas/client';
@@ -17,6 +18,7 @@ const MULTI_USER_PROTOCOLS = new Set([
   'mtproto',
   'amneziawg',
   'tuic',
+  'masque',
 ]);
 
 interface BulkAttachInboundsModalProps {
@@ -35,6 +37,8 @@ export default function BulkAttachInboundsModal({
   onSubmit,
 }: BulkAttachInboundsModalProps) {
   const { t } = useTranslation();
+  // LUCX-HOOK: touch screens — no search box, so the keyboard can't cover the list (lucx.342)
+  const touch = useCoarsePointer();
   const [messageApi, messageContextHolder] = message.useMessage();
   const [targetIds, setTargetIds] = useState<number[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -105,12 +109,14 @@ export default function BulkAttachInboundsModal({
             />
             <Select
               mode="multiple"
+              tagRender={selectTagRender}
               style={{ width: '100%' }}
               value={targetIds}
               onChange={setTargetIds}
               options={targetOptions}
               placeholder={t('pages.clients.attachToInboundsTargets')}
-              showSearch={{ optionFilterProp: 'label' }}
+              aria-label={t('pages.clients.attachToInboundsTargets')}
+              showSearch={touch ? false : { optionFilterProp: 'label' }}
               autoFocus
             />
           </>

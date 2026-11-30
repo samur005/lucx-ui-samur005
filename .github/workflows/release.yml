@@ -2,11 +2,23 @@ name: Release LucX-UI
 
 on:
   workflow_dispatch:
+  # Only main (dev channel) and version tags ship binaries; build any other
+  # branch on demand via workflow_dispatch.
   push:
     branches:
-      - "**"
+      - main
     tags:
       - "v*.*.*"
+    paths:
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - "**.sh"
+      - "frontend/**"
+      - "x-ui.service.debian"
+      - "x-ui.service.arch"
+      - "x-ui.service.rhel"
+      - ".github/workflows/release.yml"
   pull_request:
 
 jobs:
@@ -109,10 +121,15 @@ jobs:
           mkdir x-ui/bin
           # LUCX-HOOK: AWG — DKMS install script for the amneziawg kernel module.
           cp bin/install-awg-module.sh x-ui/bin/ || true
+          # LUCX-HOOK: bin/lucx-acme.sh (ACME on loopback, :80 forwarded)
+          cp bin/lucx-acme.sh x-ui/bin/
+          # LUCX-HOOK: bin/lucx-host-tune.sh (issue #215 host auto-setup)
+          cp bin/lucx-host-tune.sh x-ui/bin/
+          # END LUCX-HOOK
           cd x-ui/bin
 
           # Download dependencies
-          Xray_URL="https://github.com/XTLS/Xray-core/releases/download/v26.9.9/"
+          Xray_URL="https://github.com/XTLS/Xray-core/releases/download/v26.11.9/"
           if [ "${{ matrix.platform }}" == "amd64" ]; then
             fetch ${Xray_URL}Xray-linux-64.zip
             unzip Xray-linux-64.zip
@@ -164,28 +181,6 @@ jobs:
               rm -rf "${MTG_PKG}" "${MTG_PKG}.tar.gz"
               ;;
           esac
-          case "${{ matrix.platform }}" in
-            amd64)
-              curl -sfLRO $CURL_RETRY "https://github.com/EAimTY/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-x86_64-unknown-linux-musl"
-              mv "tuic-server-1.0.0-x86_64-unknown-linux-musl" "tuic-server"
-              chmod +x "tuic-server"
-              ;;
-            arm64)
-              curl -sfLRO $CURL_RETRY "https://github.com/EAimTY/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-aarch64-unknown-linux-musl"
-              mv "tuic-server-1.0.0-aarch64-unknown-linux-musl" "tuic-server"
-              chmod +x "tuic-server"
-              ;;
-            armv7)
-              curl -sfLRO $CURL_RETRY "https://github.com/EAimTY/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-armv7-unknown-linux-musleabihf"
-              mv "tuic-server-1.0.0-armv7-unknown-linux-musleabihf" "tuic-server"
-              chmod +x "tuic-server"
-              ;;
-            386)
-              curl -sfLRO $CURL_RETRY "https://github.com/EAimTY/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-i686-unknown-linux-musl"
-              mv "tuic-server-1.0.0-i686-unknown-linux-musl" "tuic-server"
-              chmod +x "tuic-server"
-              ;;
-          esac
           # LUCX-HOOK: unpack third_party sidecars into the GitHub tarball so
           # first install has cores without a second GitHub-raw fetch.
           # SourceCraft stays SLIM (100 MB) and ships a separate sidecar tar.
@@ -220,13 +215,72 @@ jobs:
       - name: Pack tunnel sidecars
         run: bash bin/pack-sidecars.sh ${{ matrix.platform }} "$PWD/x-ui/bin"
 
+      # LUCX-HOOK: pack-sidecars.sh builds anytls only when the file is absent,
+      # so a stale copy would ship without the -fallback overlay (probes on the
+      # AnyTLS domain then get a dropped TLS connection). Text check: works for
+      # the arm64 binary on the amd64 runner too.
+      - name: Check AnyTLS fallback overlay
+        run: |
+          set -euo pipefail
+          BIN="x-ui/bin/anytls-linux-${{ matrix.platform }}"
+          test -s "$BIN"
+          grep -aq 'hand the connection to this plain-TCP address' "$BIN" || {
+            echo "::error::$BIN was built without third_party/patches/anytls-server-inbound_tcp.go.overlay (-fallback)"
+            exit 1
+          }
+          grep -aq 'per-user passwords, one name:password per line' "$BIN" || {
+            echo "::error::$BIN was built without third_party/patches/anytls-server-users.go.overlay (-users-file)"
+            exit 1
+          }
+      # LUCX-HOOK: TrustTunnel behind the SNI gateway needs the PROXY v1 patch
+      # (third_party/patches/trusttunnel-proxy-protocol.patch, bin/build-trusttunnel.sh);
+      # the stock release would hide every client IP. The vendored binary wins
+      # over the download, so a stale copy would ship silently.
+      - name: Check TrustTunnel PROXY patch
+        run: |
+          set -euo pipefail
+          BIN="x-ui/bin/trusttunnel-linux-${{ matrix.platform }}"
+          test -s "$BIN"
+          grep -aq '+lucx.proxy' "$BIN" || {
+            echo "::error::$BIN is the stock TrustTunnel; rebuild it with bin/build-trusttunnel.sh and refresh third_party/sidecars/linux-${{ matrix.platform }}/trusttunnel-linux-${{ matrix.platform }}.gz"
+            exit 1
+          }
+
+      # LUCX-HOOK: wgobfs — Phobos fork of ClusterM wg-obfuscator (GPL-3.0, C).
+      # PIN 22aedefd (reactive bump policy, lucx.309): the fork adds mode=socks5,
+      # MEDIA/TLS masking and socks5-users on top of upstream STUN/AUTO/NONE.
+      # zig (already set up for CSQTT) cross-compiles the musl static build.
+      - name: Build wgobfs (Phobos fork)
+        run: |
+          set -euo pipefail
+          P="${{ matrix.platform }}"
+          case "$P" in
+            amd64) ZT=x86_64-linux-musl ;;
+            arm64) ZT=aarch64-linux-musl ;;
+            *) echo "no wgobfs for $P" >&2; exit 1 ;;
+          esac
+          WGOBFS_PIN=22aedefda053062dc58c036072d2da6e216d5a34
+          rm -rf /tmp/phobos && git init -q /tmp/phobos
+          git -C /tmp/phobos remote add origin https://github.com/Ground-Zerro/Phobos.git
+          git -C /tmp/phobos fetch -q --depth 1 origin "$WGOBFS_PIN"
+          git -C /tmp/phobos checkout -q FETCH_HEAD
+          # clang >=17 (zig) split 512-bit EVEX out of avx512f: widen the
+          # runtime-dispatch attribute so xor_apply_mask_avx512 compiles; the
+          # cpuid dispatch stays intact. GCC builds don't take this path.
+          sed -i 's/target("avx512f")/target("avx512f,evex512")/' /tmp/phobos/src/phobos-obfuscator/obfuscation.h
+          make -C /tmp/phobos/src/phobos-obfuscator -j"$(nproc)" CC="zig cc -target ${ZT}" STATIC=1 ARCH=zig-neutral
+          cp /tmp/phobos/src/phobos-obfuscator/wg-obfuscator "$PWD/x-ui/bin/wgobfs-linux-${P}"
+          chmod +x "$PWD/x-ui/bin/wgobfs-linux-${P}"
+          rm -rf /tmp/phobos
+      # END LUCX-HOOK
+
       - name: Build Telegram WEB proxy sidecars
         run: |
           set -euo pipefail
           DEST="$PWD/x-ui/bin"
           mkdir -p "$DEST"
           P="${{ matrix.platform }}"
-          TPROXY_SHA=acc252ece3a25c29e9b83f608499a5567a33ab2a
+          TPROXY_SHA=c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8
           rm -rf /tmp/tproxy-src
           mkdir /tmp/tproxy-src
           git -C /tmp/tproxy-src init
@@ -237,13 +291,14 @@ jobs:
           if [ "$P" != amd64 ]; then
             exit 0
           fi
-          MTPROXY_SHA=f36d8af769ffaeac36978d38c2c0f6d1104c2137
-          MTPROXY_SUM=919795c416b870670841a21d1930ad97a24c7b84b9eb8c6f9e3de32f2fdf4655
+          MTPROXY_SHA=96cfd2faeeb6f0c98a79b5d2c5f1dc94fdff3806
+          MTPROXY_SUM=7fe4696efbd5b0601b0e3fb823b698369a5a9d5eff83da20db7e4afb19d8483c
           curl -fsSL -o /tmp/MTProxy.tar.gz "https://github.com/TelegramMessenger/MTProxy/archive/${MTPROXY_SHA}.tar.gz"
           echo "${MTPROXY_SUM}  /tmp/MTProxy.tar.gz" | sha256sum -c
           rm -rf /tmp/MTProxy
           mkdir /tmp/MTProxy
           tar -C /tmp/MTProxy --strip-components=1 -xzf /tmp/MTProxy.tar.gz
+          patch -d /tmp/MTProxy -p1 < third_party/patches/mtproxy-secret-file.patch
           docker run --rm --user 0 -v /tmp/MTProxy:/src -w /src ubuntu:22.04 bash -lc \
             'apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc make libssl-dev zlib1g-dev >/dev/null && make -j"$(nproc)"'
           cp /tmp/MTProxy/objs/bin/mtproto-proxy "$DEST/mtproxy-linux-${P}"
@@ -258,7 +313,7 @@ jobs:
           set -euo pipefail
           P="${{ matrix.platform }}"
           : > x-ui/bin/lucx-pins.txt
-          for c in caddy-naive naive-client olcrtc qwdtt csqtt mieru mieru-client trusttunnel trusttunnel-client anytls tproxy caddy-layer4; do
+          for c in caddy-naive naive-client olcrtc telemt mtproto-zig qwdtt csqtt masterdns aivpn openflux mieru mieru-client trusttunnel trusttunnel-client anytls tproxy caddy-layer4 wgobfs; do
             f="x-ui/bin/${c}-linux-${P}"
             [ -x "$f" ] || continue
             echo "${c}-linux-${P} $(sha256sum "$f" | awk '{print $1}')" >> x-ui/bin/lucx-pins.txt
@@ -267,6 +322,43 @@ jobs:
             echo "mtproxy-linux-amd64 $(sha256sum x-ui/bin/mtproxy-linux-amd64 | awk '{print $1}')" >> x-ui/bin/lucx-pins.txt
           fi
           test -s x-ui/bin/lucx-pins.txt
+
+      # GitHub issue #183: a stale vendored core can silently mask the pin
+      # build (pack-sidecars.sh rebuilds only when the file is absent), so the
+      # shipped binary must prove it understands every provider the UI accepts.
+      - name: Smoke-test olcRTC providers
+        run: |
+          set -euo pipefail
+          P="${{ matrix.platform }}"
+          BIN="x-ui/bin/olcrtc-linux-${P}"
+          test -x "$BIN"
+          for provider in jitsi telemost wbstream salutejazz vkcalls mtslink; do
+            cat > /tmp/olcrtc-smoke.yaml <<EOF
+          mode: srv
+          auth:
+            provider: ${provider}
+          room:
+            id: https://example.com/call/smoke
+          crypto:
+            key: 0000000000000000000000000000000000000000000000000000000000000000
+          net:
+            transport: vp8channel
+          vp8:
+            fps: 30
+            batch_size: 16
+          liveness:
+            interval: 10s
+            timeout: 15s
+            failures: 4
+          debug: false
+          EOF
+            timeout 8 "$BIN" /tmp/olcrtc-smoke.yaml > /tmp/olcrtc-smoke.log 2>&1 || true
+            if grep -q "unsupported provider" /tmp/olcrtc-smoke.log; then
+              echo "::error::olcrtc-linux-${P} rejects provider ${provider} (stale vendored core?)" >&2
+              cat /tmp/olcrtc-smoke.log >&2
+              exit 1
+            fi
+          done
 
       - name: Package
         run: |
@@ -278,10 +370,10 @@ jobs:
           set -euo pipefail
           P="${{ matrix.platform }}"
           tar -tzf "x-ui-linux-${P}.tar.gz" | tee /tmp/list
-          for f in x-ui/x-ui x-ui/x-ui.sh "x-ui/bin/xray-linux-${P}" "x-ui/bin/mtg-linux-${P}" x-ui/bin/install-awg-module.sh x-ui/bin/lucx-pins.txt; do
+          for f in x-ui/x-ui x-ui/x-ui.sh "x-ui/bin/xray-linux-${P}" "x-ui/bin/mtg-linux-${P}" x-ui/bin/install-awg-module.sh x-ui/bin/lucx-acme.sh x-ui/bin/lucx-host-tune.sh x-ui/bin/lucx-pins.txt; do
             grep -Fxq "$f" /tmp/list || { echo "missing $f"; exit 1; }
           done
-          for c in caddy-naive naive-client olcrtc qwdtt csqtt mieru mieru-client trusttunnel trusttunnel-client anytls tproxy caddy-layer4; do
+          for c in caddy-naive naive-client olcrtc qwdtt csqtt openflux mieru mieru-client trusttunnel trusttunnel-client anytls tproxy caddy-layer4 telemt mtproto-zig wgobfs; do
             grep -Fxq "x-ui/bin/${c}-linux-${P}" /tmp/list || { echo "missing ${c}-linux-${P}"; exit 1; }
           done
           if [ "$P" = amd64 ]; then
@@ -314,6 +406,147 @@ jobs:
           # the panel's stable update channel both read that endpoint.
           prerelease: false
           # END LUCX-HOOK
+
+  # =================================
+  #  Windows Build
+  # =================================
+  build-windows:
+    name: Build for Windows
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        platform:
+          - amd64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      # Frontend dist must be built BEFORE go build — see comment on the
+      # Linux job above. This step is identical except npm runs on the
+      # Windows runner here.
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend bundle
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+        working-directory: frontend
+
+      - name: Install MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-sqlite3
+            mingw-w64-x86_64-pkg-config
+
+      - name: Build 3X-UI for Windows (CGO)
+        shell: msys2 {0}
+        run: |
+          export PATH="/c/hostedtoolcache/windows/go/$(ls /c/hostedtoolcache/windows/go | sort -V | tail -n1)/x64/bin:$PATH"
+
+          export CGO_ENABLED=1
+          export GOOS=windows
+          export GOARCH=amd64
+          export CC=x86_64-w64-mingw32-gcc
+
+          which go
+          go version
+          gcc --version
+
+          # Version info + manifest resource: a bare stripped Go exe scores high on AV heuristics.
+          PANEL_VERSION=$(tr -d '[:space:]' < internal/config/version)
+          go run github.com/tc-hib/go-winres@v0.3.3 make --arch amd64 \
+            --product-version "$PANEL_VERSION" --file-version "$PANEL_VERSION"
+
+          # Stamp the commit into per-commit (dev channel) builds only.
+          LDFLAGS="-w -s"
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            LDFLAGS="$LDFLAGS -X github.com/mhsanaei/3x-ui/v3/internal/config.buildCommit=${GITHUB_SHA:0:8} -X github.com/mhsanaei/3x-ui/v3/internal/config.buildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          fi
+          go build -buildvcs=true -ldflags "$LDFLAGS" -o xui-release.exe -v .
+
+      - name: Copy and download resources
+        shell: pwsh
+        run: |
+          $retry = @{ MaximumRetryCount = 5; RetryIntervalSec = 10 }
+          mkdir x-ui
+          Copy-Item xui-release.exe x-ui\3x-ui.exe
+          mkdir x-ui\bin
+          cd x-ui\bin
+
+          # Download Xray for Windows
+          $Xray_URL = "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/"
+          Invoke-WebRequest @retry -Uri "${Xray_URL}Xray-windows-64.zip" -OutFile "Xray-windows-64.zip"
+          Expand-Archive -Path "Xray-windows-64.zip" -DestinationPath .
+          Remove-Item "Xray-windows-64.zip"
+          Remove-Item geoip.dat, geosite.dat -ErrorAction SilentlyContinue
+          Invoke-WebRequest @retry -Uri "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat" -OutFile "geoip.dat"
+          Invoke-WebRequest @retry -Uri "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat" -OutFile "geosite.dat"
+          Invoke-WebRequest @retry -Uri "https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geoip.dat" -OutFile "geoip_IR.dat"
+          Invoke-WebRequest @retry -Uri "https://github.com/chocolate4u/Iran-v2ray-rules/releases/latest/download/geosite.dat" -OutFile "geosite_IR.dat"
+          Invoke-WebRequest @retry -Uri "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat" -OutFile "geoip_RU.dat"
+          Invoke-WebRequest @retry -Uri "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat" -OutFile "geosite_RU.dat"
+          Rename-Item xray.exe xray-windows-amd64.exe
+
+          # mtg-multi (MTProto sidecar) publishes a prebuilt Windows binary, so
+          # download and unpack it instead of compiling. The tag comes from the
+          # release-page redirect on github.com — not api.github.com, whose
+          # outages have failed release runs while asset downloads kept working.
+          $MTG_MULTI_VER = (curl.exe -sf --retry 5 --retry-all-errors --retry-delay 3 -o NUL -w '%{redirect_url}' "https://github.com/mhsanaei/mtg-multi/releases/latest") -replace '^.*/releases/tag/', ''
+          if (-not $MTG_MULTI_VER -or $MTG_MULTI_VER -notmatch '^v[\d.]+$') { throw "could not resolve the latest mtg-multi release tag" }
+          $MTG_PKG = "mtg-multi-$($MTG_MULTI_VER.TrimStart('v'))-windows-amd64"
+          curl.exe -sfLRO --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/mhsanaei/mtg-multi/releases/download/$MTG_MULTI_VER/$MTG_PKG.zip"
+          Expand-Archive -Path "$MTG_PKG.zip" -DestinationPath "mtg-tmp" -Force
+          Move-Item "mtg-tmp/$MTG_PKG/mtg-multi.exe" "mtg-windows-amd64.exe"
+          Remove-Item -Recurse -Force "mtg-tmp", "$MTG_PKG.zip"
+
+          cd ..
+          Copy-Item -Path ..\windows_files\* -Destination . -Recurse
+          cd ..
+
+      - name: Package to Zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path .\x-ui -DestinationPath "x-ui-windows-amd64.zip"
+          $hash = (Get-FileHash x-ui-windows-amd64.zip -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD\x-ui-windows-amd64.zip.sha256", "$hash  x-ui-windows-amd64.zip`n")
+
+      - name: Upload files to Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: x-ui-windows-amd64
+          path: |
+            ./x-ui-windows-amd64.zip
+            ./x-ui-windows-amd64.zip.sha256
+
+      - name: Upload files to GH release
+        uses: svenstaro/upload-release-action@v2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          tag: ${{ github.ref_name }}
+          file: x-ui-windows-amd64.zip*
+          file_glob: true
+          overwrite: true
+          prerelease: false
 
   # =================================
   #  Rolling dev channel (per-commit)

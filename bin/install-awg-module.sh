@@ -59,7 +59,10 @@ done
 # PACKAGE_VERSION is always "1.0.0" (v1 and v3 alike), so a version string
 # cannot discriminate builds.
 AWG_MODULE_MARKER="/etc/x-ui/.awg-module-version"
-AWG_KMOD_PIN="3c38e168beb7c60dec41dfe423d41555205a3dac"
+AWG_KMOD_PIN="4569c4c67f3a57414969260cafbbd04694fbaae0"
+# Tag of the same commit, stamped into src/version.h before the DKMS build —
+# see the stamp comment in the build block.
+AWG_KMOD_TAG="v3.1.20260906"
 AWG_TOOLS_PIN="ee0f0a9aa34ff0a0da4b3433b9512781cfe02843"
 
 # Prefer a GitHub tarball over `git fetch`. git-smart-HTTP 401 prompts
@@ -181,73 +184,76 @@ awg_tools_stale() {
     return 1
 }
 
-# Compat for Linux ≥ 7.1.5 (and distro backports): udp_tunnel_sock_release /
-# setup_udp_tunnel_sock take struct sock * instead of struct socket *.
-# Upstream PR amnezia-vpn/amneziawg-linux-kernel-module#218. No-op when
-# master already has the wrappers — drop this after that merge.
+# Compat for the udp_tunnel ABI change: Linux 7.1.5 changed
+# udp_tunnel_sock_release / setup_udp_tunnel_sock from struct socket * to
+# struct sock *, but distros backport the new ABI BELOW that version — the
+# version-gated macro in the tree then mis-decodes struct sock * again
+# (Igor, Ubuntu generic 7.0.0-38: "expected 'struct sock *' but argument is
+# of type 'struct socket *'"). Replace the LINUX_VERSION_CODE-gated macro
+# pair in compat/compat.h with a compile-time signature probe (PR #218
+# style); call sites in socket.c already pass struct sock *.
 apply_udp_tunnel_abi_compat() {
-    local f="${1:-socket.c}"
-    if grep -qF 'wg_udp_tunnel_sock_release' "$f" 2>/dev/null; then
+    local f="${1:-compat/compat.h}"
+    if grep -qF 'wg_setup_udp_tunnel_sock' "$f" 2>/dev/null; then
         echo -e "${GREEN}udp_tunnel ABI wrappers already in tree — skip.${NC}"
         return 0
     fi
     if ! command -v python3 >/dev/null 2>&1; then
-        echo -e "${YELLOW}python3 нет — патч udp_tunnel ABI пропущен (ядра 7.1.5+ не соберутся).${NC}"
+        echo -e "${YELLOW}python3 нет — патч udp_tunnel ABI пропущен (ядра с backport-ABI не соберутся).${NC}"
         return 0
     fi
-    echo -e "${YELLOW}Патч udp_tunnel ABI (ядро 7.1.5+, PR #218)...${NC}"
+    echo -e "${YELLOW}Патч udp_tunnel ABI (детект сигнатуры вместо версии)...${NC}"
     python3 - "$f" <<'PY'
 import sys
 path = sys.argv[1]
 text = open(path, encoding="utf-8", errors="surrogateescape").read()
-repls = [
-    ("udp_tunnel_sock_release(sock->sk_socket)",
-     "wg_udp_tunnel_sock_release(sock, sock->sk_socket)"),
-    ("setup_udp_tunnel_sock(net, new4, &cfg)",
-     "wg_setup_udp_tunnel_sock(net, new4, &cfg)"),
-    ("udp_tunnel_sock_release(new4)",
-     "wg_udp_tunnel_sock_release(new4->sk, new4)"),
-    ("setup_udp_tunnel_sock(net, new6, &cfg)",
-     "wg_setup_udp_tunnel_sock(net, new6, &cfg)"),
-]
-new = text
-for old, repl in repls:
-    if old not in new:
-        sys.stderr.write("udp_tunnel ABI: no match for %s\n" % old)
-        sys.exit(1)
-    new = new.replace(old, repl, 1)
-needle = "static void sock_free(struct sock *sock)"
-if needle not in new:
-    sys.stderr.write("udp_tunnel ABI: sock_free not found\n")
-    sys.exit(1)
-wrapper = """\
+needle = """\
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 5)
+#include <net/udp_tunnel.h>
+#define setup_udp_tunnel_sock(net, sk, sock_cfg) setup_udp_tunnel_sock(net, sk->sk_socket, sock_cfg)
+#define udp_tunnel_sock_release(sk) udp_tunnel_sock_release(sk->sk_socket)
+#endif
+"""
+dispatch = """\
 /*
- * Linux 7.1.5+ (and some distro backports) changed
- * udp_tunnel_sock_release()/setup_udp_tunnel_sock() to take struct sock *
- * instead of struct socket *. Detect the real signature at compile time.
- * From amneziawg-linux-kernel-module PR #218. Remove once upstream merges.
+ * Linux 7.1.5 changed udp_tunnel_sock_release()/setup_udp_tunnel_sock() from
+ * struct socket * to struct sock *, but distros backport the new ABI below
+ * that version (Ubuntu generic 7.0.0-38, Debian 13 7.1.7+deb13), so
+ * LINUX_VERSION_CODE cannot detect it. Probe the real signature at compile
+ * time instead; call sites in socket.c already pass struct sock *.
+ * From amneziawg-linux-kernel-module PR #218, adapted. LucX-UI patch.
  */
-static inline void wg_udp_tunnel_sock_release(struct sock *sk, struct socket *sock)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 5)
+#include <net/udp_tunnel.h>
+
+static inline void wg_udp_tunnel_sock_release(struct sock *sk)
 {
 	if (__builtin_types_compatible_p(typeof(&udp_tunnel_sock_release), void (*)(struct sock *)))
 		((void (*)(struct sock *))udp_tunnel_sock_release)(sk);
 	else
-		((void (*)(struct socket *))udp_tunnel_sock_release)(sock);
+		((void (*)(struct socket *))udp_tunnel_sock_release)(sk->sk_socket);
 }
 
-static inline void wg_setup_udp_tunnel_sock(struct net *net, struct socket *sock,
-					     struct udp_tunnel_sock_cfg *cfg)
+static inline void wg_setup_udp_tunnel_sock(struct net *net, struct sock *sk,
+					    struct udp_tunnel_sock_cfg *cfg)
 {
 	if (__builtin_types_compatible_p(typeof(&setup_udp_tunnel_sock),
-					  void (*)(struct net *, struct sock *, struct udp_tunnel_sock_cfg *)))
-		((void (*)(struct net *, struct sock *, struct udp_tunnel_sock_cfg *))setup_udp_tunnel_sock)(net, sock->sk, cfg);
+					 void (*)(struct net *, struct sock *, struct udp_tunnel_sock_cfg *)))
+		((void (*)(struct net *, struct sock *, struct udp_tunnel_sock_cfg *))setup_udp_tunnel_sock)(net, sk, cfg);
 	else
-		((void (*)(struct net *, struct socket *, struct udp_tunnel_sock_cfg *))setup_udp_tunnel_sock)(net, sock, cfg);
+		((void (*)(struct net *, struct socket *, struct udp_tunnel_sock_cfg *))setup_udp_tunnel_sock)(net, sk->sk_socket, cfg);
 }
 
+/* Macros come AFTER the wrapper bodies: inside a wrapper the raw symbol
+ * must still resolve to the real kernel function, not to itself. */
+#define setup_udp_tunnel_sock(net, sk, sock_cfg) wg_setup_udp_tunnel_sock(net, sk, sock_cfg)
+#define udp_tunnel_sock_release(sk) wg_udp_tunnel_sock_release(sk)
+#endif
 """
-new = new.replace(needle, wrapper + needle, 1)
-open(path, "w", encoding="utf-8", errors="surrogateescape").write(new)
+if needle not in text:
+    sys.stderr.write("udp_tunnel ABI: version-gated block not found in compat.h\n")
+    sys.exit(1)
+open(path, "w", encoding="utf-8", errors="surrogateescape").write(text.replace(needle, dispatch, 1))
 PY
 }
 
@@ -441,6 +447,17 @@ if [[ $FORCE_REBUILD -eq 0 ]]; then
     if [[ -n "$INSTALLED_AWG_SHA" && "$INSTALLED_AWG_SHA" == "$AWG_KMOD_PIN" ]]; then
         AWG_NEED_MODULE=0
     fi
+    # lucx.343: a matching marker proves the pin, not the artifact — hosts whose
+    # last build predates the version.h sed below keep the frozen upstream
+    # stamp (live: marker 4569c4c with an 0812 .ko) and would skip forever.
+    if [[ $AWG_NEED_MODULE -eq 0 ]]; then
+        KO=$(find "/lib/modules/$(uname -r)/updates/dkms" -name 'amneziawg.ko.*' 2>/dev/null | head -1)
+        STAMP=$(modinfo -F version "$KO" 2>/dev/null | head -1)
+        if [[ -n "$KO" && "$STAMP" != "${AWG_KMOD_TAG#v}" ]]; then
+            echo -e "${YELLOW}Артефакт /lib/modules помечен '${STAMP:-?}' вместо ${AWG_KMOD_TAG#v} — пересборка.${NC}"
+            AWG_NEED_MODULE=1
+        fi
+    fi
     if [[ $AWG_NEED_MODULE -eq 0 ]] && ! awg_tools_stale; then
         echo -e "${GREEN}Модуль amneziawg уже целевой (${INSTALLED_AWG_SHA:0:12}) — пропуск.${NC}"
         modprobe amneziawg 2>/dev/null || true
@@ -506,16 +523,20 @@ if ! command -v dkms >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! c
     exit 1
 fi
 
-# openresolv — awg-quick вызывает resolvconf при наличии DNS= в .conf.
-# Без него awg-quick up падает с "resolvconf: command not found".
-apt-get install -y -q openresolv 2>/dev/null || echo -e "${YELLOW}openresolv не установлен — awg-quick может падать на DNS=${NC}"
+# openresolv НЕ ставим. Наш рендерер не пишет DNS= в .conf (client_conf.go /
+# manager.go), значит awg-quick не зовёт resolvconf вообще. При этом на
+# Debian 12+ openresolv конфликтует с systemd-resolved: apt удаляет resolved
+# и libnss-resolve, /etc/resolv.conf остаётся висячей ссылкой на
+# /run/systemd/resolve/resolv.conf → системный DNS полностью падает
+# (воспроизведено тестером на чистом Debian 13). Не ре-анимировать эту
+# установку без отдельного разговора.
 
 # systemd-resolved — на Debian 13+ resolvconf symlink указывает на
 # systemd-resolved backend, но сам сервис может быть не enabled. Тогда
 # awg-quick up с DNS= падает с "Failed to set DNS configuration: Unit
 # dbus-org.freedesktop.resolve1.service not found" → интерфейс откатывается
 # → reconcile failed every 10s (поймано тестером VladufQa на awgo-3).
-# Enable сервис если он установлен; если нет — openresolv выше уже покрыл.
+# Enable сервис если он установлен; openresolv выше намеренно НЕ ставится.
 if systemctl list-unit-files 2>/dev/null | grep -q systemd-resolved; then
     systemctl enable --now systemd-resolved 2>/dev/null && \
         echo -e "${GREEN}systemd-resolved enabled (resolvconf backend)${NC}" || true
@@ -647,8 +668,8 @@ if [[ $AWG_NEED_MODULE -eq 1 ]]; then
     fi
     OLD_DKMS_VER=$(dkms status amneziawg 2>/dev/null | grep -oP 'amneziawg, \K[^,]+(?=,)' | head -1 || true)
 
-    apply_udp_tunnel_abi_compat socket.c || \
-        echo -e "${YELLOW}Патч udp_tunnel ABI не применился — продолжаем (ядра 7.1.5+ могут не собраться).${NC}"
+    apply_udp_tunnel_abi_compat compat/compat.h || \
+        echo -e "${YELLOW}Патч udp_tunnel ABI не применился — продолжаем (backport-ABI не соберётся).${NC}"
     # Prefer the running kernel; if its headers are missing (meta-upgrade
     # already pulled a newer image), build for the first kernel that has
     # headers so install can finish without a mid-script reboot (lucx.122).
@@ -668,9 +689,23 @@ if [[ $AWG_NEED_MODULE -eq 1 ]]; then
     apply_blake2s_zinc_compat compat/compat.h || \
         echo -e "${YELLOW}Патч blake2s zinc не применился — Ubuntu 20.04 5.4 может не собраться.${NC}"
 
+    # Upstream froze WIREGUARD_VERSION "3.1.20260812" in src/version.h on every
+    # tag since 0812: Kbuild -D's the version only when the make variable is set
+    # and DKMS's plain build never sets it, so /sys/module/amneziawg/version
+    # (dashboard pill) and modinfo would keep reporting the frozen number for
+    # every pin we build. Stamp our tag instead. Parseable X.Y only — the Go
+    # side (moduleVersionAtLeast / ModuleSupportsAwg3*) trusts a 3.x sysfs
+    # value; a bare SHA would disable the masked-kallsyms fallback and drop
+    # HPK/timers from rendered configs.
+    sed -i "s|#define WIREGUARD_VERSION .*|#define WIREGUARD_VERSION \"${AWG_KMOD_TAG#v}\"|" version.h
+
     # Stage the sources under the real version and compile for the booted kernel.
+    # lucx.343: the same-version dkms state (/var/lib/dkms) survives the source
+    # re-stage — left in place, dkms build/install report "already built/installed"
+    # and skip, so a rebuild after a failed/stale stamp never recompiles.
     sed -i "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"${MOD_VER}\"/" dkms.conf
     rm -rf "/usr/src/amneziawg-${MOD_VER}"
+    rm -rf "/var/lib/dkms/amneziawg/${MOD_VER}"
     make dkms-install WIREGUARD_VERSION="${MOD_VER}" 2>/dev/null || true
     dkms add -m amneziawg -v "${MOD_VER}" 2>/dev/null || true
     dkms build -m amneziawg -v "${MOD_VER}" -k "${BUILD_K}" || {
@@ -721,6 +756,25 @@ if [[ $AWG_NEED_MODULE -eq 1 ]]; then
         cd /tmp; rm -rf "$KERNEL_MOD_DIR"
         exit 1
     }
+    # lucx.343: dkms install may pass while /lib/modules keeps the older
+    # same-version artifact ("already installed", identical vermagic) — the
+    # fresh .ko.xz then stays in /var/lib/dkms and the booted kernel keeps the
+    # old stamp (live: rebuilt 4569c4c, pill kept 3.1.20260812). DKMS's own
+    # "specify --force" hint mis-parses --force as a kernel name.
+    install_built_ko() { # $1=kernel — put the freshly built .ko into /lib/modules
+        local K=$1 src dir dst
+        src=$(find "/var/lib/dkms/amneziawg/${MOD_VER}/${K}/x86_64/module" -name 'amneziawg.ko.*' 2>/dev/null | head -1)
+        [[ -n "$src" ]] || return 0
+        dir="/lib/modules/${K}/updates/dkms"
+        dst="${dir}/$(basename "$src")"
+        if ! cmp -s "$src" "$dst"; then
+            mkdir -p "$dir"
+            cp "$src" "$dst"
+            depmod -a "$K" 2>/dev/null || true
+            echo -e "${YELLOW}dkms install оставил старый артефакт для $K — скопирован свежий .ko.${NC}"
+        fi
+    }
+    install_built_ko "${BUILD_K}"
     # Compile for every other installed kernel that has headers, so a reboot
     # into a freshly upgraded kernel boots straight onto the new module.
     for KERN in $(ls -1 /lib/modules 2>/dev/null); do
@@ -729,7 +783,17 @@ if [[ $AWG_NEED_MODULE -eq 1 ]]; then
         dkms build -m amneziawg -v "${MOD_VER}" -k "$KERN" 2>/dev/null && \
             dkms install -m amneziawg -v "${MOD_VER}" -k "$KERN" 2>/dev/null || \
             echo -e "${YELLOW}Модуль для ядра $KERN не собран — соберётся при следующем dkms autoinstall${NC}"
+        install_built_ko "$KERN"
     done
+    # lucx.343: the artifact on disk must carry the tag stamp — it is what the
+    # next boot loads and what the Go side reads from sysfs (moduleVersionAtLeast).
+    KO=$(find "/lib/modules/${BUILD_K}/updates/dkms" -name 'amneziawg.ko.*' 2>/dev/null | head -1)
+    STAMP=$(modinfo -F version "$KO" 2>/dev/null | head -1)
+    if [[ -z "$KO" || "$STAMP" != "${AWG_KMOD_TAG#v}" ]]; then
+        echo -e "${RED}/lib/modules/${BUILD_K} помечен '${STAMP:-нет}', ожидался ${AWG_KMOD_TAG#v} — после ребута вернётся старая версия.${NC}"
+        cd /tmp; rm -rf "$KERNEL_MOD_DIR"
+        exit 1
+    fi
 
     cd /tmp; rm -rf "$KERNEL_MOD_DIR"
     # Write the commit SHA marker so update.sh's rebuild gate compares like
@@ -763,10 +827,40 @@ if ! command -v awg-quick &>/dev/null; then
     echo -e "${RED}Дособрать вручную: apt install build-essential curl && bash /usr/local/x-ui/bin/install-awg-module.sh${NC}"
 fi
 
+# Secure Boot state: mokutil is not an apt dependency of this script, so fall
+# back to the EFI variable (last byte = 1 when enabled). Empty/legacy boot = 0.
+awg_sb_enabled() {
+    if command -v mokutil &>/dev/null; then
+        mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled" && return 0
+        return 1
+    fi
+    local sb="/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d0-9db0-00c04fd41ecb"
+    [[ -f "$sb" ]] && [[ "$(tail -c 1 "$sb" 2>/dev/null | tr -d '\0')" == "1" ]] && return 0
+    return 1
+}
+
+awg_sb_error() {
+    echo -e "${RED}┌──────────────────────────────────────────────────────┐${NC}"
+    echo -e "${RED}│ Модуль amneziawg не загружен: SECURE BOOT включён.   │${NC}"
+    echo -e "${RED}│ Ядро отклонило неподписанный модуль                  │${NC}"
+    echo -e "${RED}│ (Key was rejected by service).                       │${NC}"
+    echo -e "${RED}│ Варианты: отключить Secure Boot в BIOS/UEFI хостера  │${NC}"
+    echo -e "${RED}│ или подписать модуль (sbsign + MOK enrollment).      │${NC}"
+    echo -e "${RED}└──────────────────────────────────────────────────────┘${NC}"
+}
+
+if awg_sb_enabled; then
+    echo -e "${YELLOW}=== Найден активный Secure Boot: неподписанный модуль может не загрузиться ===${NC}"
+fi
+
 # 5. Load module and enable autostart (only if the running kernel has the module)
 modprobe amneziawg 2>/dev/null || {
     if [[ -f "$AWG_REBOOT_FLAG" ]]; then
         echo -e "${YELLOW}Модуль собран для нового ядра — загрузится после reboot (в конце install/update).${NC}"
+    elif awg_sb_enabled; then
+        awg_sb_error
+        echo -e "${RED}ERROR: Secure Boot заблокировал загрузку модуля. AWG-инбаунды не поднимутся.${NC}"
+        exit 1
     else
         echo -e "${YELLOW}Не удалось загрузить модуль. Возможно, нужен ребут.${NC}"
         mkdir -p "$(dirname "$AWG_REBOOT_FLAG")"
@@ -801,7 +895,7 @@ else
 fi
 command -v awg &>/dev/null && echo -e "${GREEN}✓ awg установлен ($(awg version 2>&1 | head -1))${NC}"
 command -v awg-quick &>/dev/null && echo -e "${GREEN}✓ awg-quick установлен${NC}"
-command -v resolvconf &>/dev/null && echo -e "${GREEN}✓ resolvconf (openresolv) установлен${NC}"
+command -v resolvconf &>/dev/null && echo -e "${GREEN}✓ resolvconf backend (openresolv/systemd-resolved) установлен${NC}"
 # Fallback marker write: if the build block was skipped (module already loaded
 # from a prior install) the marker may still be absent on pre-lucx.51 systems.
 # Backfill it from modinfo so update.sh's version gate works next time.

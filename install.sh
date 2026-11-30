@@ -8,15 +8,16 @@ plain='\033[0m'
 
 xui_folder="${XUI_MAIN_FOLDER:=/usr/local/x-ui}"
 xui_service="${XUI_SERVICE:=/etc/systemd/system}"
-# LUCX-HOOK: LucX-UI fork source — replaces AlexeyLCP/lucx-ui for our builds.
+# LUCX-HOOK: LucX-UI fork source — replaces samur005/lucx-ui-samur005 for our builds.
 # GitHub is the default. --yandex / LUCX_SOURCE=yandex pulls the SourceCraft
 # (Yandex) release instead. Each host builds and tags on its own.
-LUCX_REPO="AlexeyLCP/lucx-ui"
+LUCX_REPO="samur005/lucx-ui-samur005"
 LUCX_BRANCH="main"
 LUCX_SOURCE="${LUCX_SOURCE:-github}"
 LUCX_SC_ORG="${LUCX_SC_ORG:-alexeylcp}"
 LUCX_SC_REPO="${LUCX_SC_REPO:-lucx-ui}"
 LUCX_SC_TOKEN="${LUCX_SC_TOKEN:-}"
+LUCX_BIND_IP="${LUCX_BIND_IP:-}"
 LUCX_INSTALL_SOURCE_FILE="/etc/x-ui/install-source"
 LUCX_VERSION_ARG=""
 
@@ -79,8 +80,10 @@ lucx_tarball_url() {
 }
 
 lucx_save_source() {
-    mkdir -p /etc/x-ui
-    lucx_normalize_source "$LUCX_SOURCE" > "${LUCX_INSTALL_SOURCE_FILE}"
+    # Defaults keep the function safe when it is executed outside the full
+    # script (regression harnesses extract installer functions under set -u).
+    mkdir -p "$(dirname "${LUCX_INSTALL_SOURCE_FILE:-/etc/x-ui/install-source}")"
+    lucx_normalize_source "${LUCX_SOURCE:-github}" > "${LUCX_INSTALL_SOURCE_FILE:-/etc/x-ui/install-source}"
 }
 
 lucx_pin_matches() {
@@ -167,7 +170,7 @@ lucx_fetch_geofiles() {
             echo -e "${green}Downloading geodata...${plain}"
         fi
         fetched=1
-        if ! curl -fLRo "${dest}/${name}" --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 180 "$url"; then
+        if ! curl -fLRo "${dest}/${name}" --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 600 "$url"; then
             echo -e "${yellow}${name}: download failed${plain}"
             rm -f "${dest}/${name}"
             case "$name" in
@@ -183,12 +186,52 @@ geoip_RU.dat|https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/lat
 geosite_RU.dat|https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat
 geoip_ROSCOM.dat|https://github.com/hydraponique/roscomvpn-geoip/releases/latest/download/geoip.dat
 geosite_ROSCOM.dat|https://github.com/hydraponique/roscomvpn-geosite/releases/latest/download/geosite.dat
+geoip_GA.dat|https://raw.githubusercontent.com/Ground-Zerro/Geo-Aggregator/main/geodat/geoip_GA.dat
+geosite_GA.dat|https://raw.githubusercontent.com/Ground-Zerro/Geo-Aggregator/main/geodat/geosite_GA.dat
 GEO
     if [[ "$fetched" -eq 0 ]]; then
         echo -e "${green}geodata already present — skip${plain}"
     fi
     return "$failed"
 }
+
+# LUCX-HOOK: DB-IP Lite IP databases for the Devices column (provider / country
+# / city). Free, CC BY 4.0, plain HTTPS — no account or key. Saved to the panel's
+# database folder, which updates keep and Docker persists. Skipped when already
+# present; the panel refreshes them itself every month, and `x-ui update-ipdb`
+# (or menu 27 → 7) updates them on demand. Never fatal: without them the panel
+# just shows IPs without labels and downloads them later.
+lucx_fetch_ipdb() {
+    local dir="${XUI_DB_FOLDER:-/etc/x-ui}" name dest tmp month got
+    local this_month last_month
+    mkdir -p "$dir" || return 0
+    this_month=$(date -u +%Y-%m)
+    last_month=$(date -u -d "$(date -u +%Y-%m-01) -1 month" +%Y-%m 2> /dev/null)
+    for name in dbip-asn-lite dbip-city-lite; do
+        dest="${dir}/${name}.mmdb"
+        [[ -s "$dest" ]] && continue
+        echo -e "${green}Downloading IP database ${name}...${plain}"
+        tmp="${dest}.tmp.$$"
+        got=""
+        for month in "$this_month" $last_month; do
+            rm -f "$tmp"
+            if curl -sSfL --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 900 \
+                "https://download.db-ip.com/free/${name}-${month}.mmdb.gz" 2> /dev/null | gzip -dc > "$tmp" 2> /dev/null &&
+                [[ -s "$tmp" ]] && tail -c 131072 "$tmp" | grep -aq 'MaxMind.com'; then
+                got="$month"
+                break
+            fi
+        done
+        if [[ -n "$got" ]] && chmod 644 "$tmp" && mv -f "$tmp" "$dest"; then
+            echo -e "${green}${name}.mmdb: ${got}${plain}"
+        else
+            rm -f "$tmp"
+            echo -e "${yellow}${name}.mmdb: download failed — the panel will retry by itself${plain}"
+        fi
+    done
+    return 0
+}
+# END LUCX-HOOK
 
 lucx_fetch_sidecars() {
     local dest="${1:-bin}"
@@ -200,7 +243,7 @@ lucx_fetch_sidecars() {
     fi
     mkdir -p "$dest"
     local name gz tmp fetched=0 skipped=0
-    for name in caddy-naive-linux-${a} naive-client-linux-${a} olcrtc-linux-${a} qwdtt-linux-${a} csqtt-linux-${a} mieru-linux-${a} mieru-client-linux-${a} trusttunnel-linux-${a} trusttunnel-client-linux-${a} anytls-linux-${a} tproxy-linux-${a} mtproxy-linux-${a} caddy-layer4-linux-${a}; do
+    for name in caddy-naive-linux-${a} naive-client-linux-${a} olcrtc-linux-${a} qwdtt-linux-${a} csqtt-linux-${a} masterdns-linux-${a} aivpn-linux-${a} openflux-linux-${a} mieru-linux-${a} mieru-client-linux-${a} trusttunnel-linux-${a} trusttunnel-client-linux-${a} anytls-linux-${a} tproxy-linux-${a} mtproxy-linux-${a} caddy-layer4-linux-${a}; do
         if lucx_pin_matches "$dest" "$name"; then
             skipped=$((skipped + 1))
             continue
@@ -275,13 +318,23 @@ lucx_parse_args() {
                 LUCX_SC_TOKEN="${1#--token=}"
                 shift
                 ;;
+            --ip)
+                LUCX_BIND_IP="$2"
+                shift 2
+                ;;
+            --ip=*)
+                LUCX_BIND_IP="${1#--ip=}"
+                shift
+                ;;
             -h | --help)
-                echo "Usage: install.sh [--yandex|--github] [--token PAT] [version]"
+                echo "Usage: install.sh [--yandex|--github] [--token PAT] [--ip ADDR] [version]"
                 echo "  --yandex   install from SourceCraft (Yandex)"
                 echo "  --github   install from GitHub (default)"
                 echo "  --token    SourceCraft PAT (private repo / API)"
+                echo "  --ip       public IPv4 the panel should use (multi-IP VPS: pick"
+                echo "             the IP your domain/cert points at, not the default one)"
                 echo "  version    tag, e.g. v3.7.0-lucx.172 or dev-latest"
-                echo "Env: LUCX_SOURCE LUCX_SC_TOKEN LUCX_SC_ORG LUCX_SC_REPO"
+                echo "Env: LUCX_SOURCE LUCX_SC_TOKEN LUCX_SC_ORG LUCX_SC_REPO LUCX_BIND_IP"
                 exit 0
                 ;;
             -*)
@@ -351,6 +404,13 @@ is_ipv6() {
 is_ip() {
     is_ipv4 "$1" || is_ipv6 "$1"
 }
+# LUCX-HOOK: --ip / LUCX_BIND_IP picks the public IP the whole install flows
+# through (cert confirm, SSL_HOST, access URL) on multi-IP VPSes; fail fast on
+# garbage right after the helpers exist.
+if [[ -n "${LUCX_BIND_IP:-}" ]] && ! is_ipv4 "${LUCX_BIND_IP:-}"; then
+    echo "Invalid --ip / LUCX_BIND_IP value: ${LUCX_BIND_IP:-}" >&2
+    exit 1
+fi
 is_domain() {
     [[ "$1" =~ ^([A-Za-z0-9](-*[A-Za-z0-9])*\.)+(xn--[a-z0-9]{2,}|[A-Za-z]{2,})$ ]] && return 0 || return 1
 }
@@ -367,21 +427,96 @@ acme_listen_flag() {
     fi
 }
 
+# LUCX-HOOK: ACME HTTP-01 on a loopback port, :80 forwarded by LucX (bin/lucx-acme.sh)
+LUCX_ACME_ARGS=()
+lucx_acme_available() {
+    [[ -f "${xui_folder}/bin/lucx-acme.sh" ]] && source "${xui_folder}/bin/lucx-acme.sh"
+}
+# END LUCX-HOOK
+
 # Port helpers
 is_port_in_use() {
     local port="$1"
     if command -v ss > /dev/null 2>&1; then
-        ss -ltn 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {exit 0} END {exit 1}'
+        ss -ltn 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {found = 1} END {exit !found}'
         return
     fi
     if command -v netstat > /dev/null 2>&1; then
-        netstat -lnt 2> /dev/null | awk -v p=":${port} " '$4 ~ p {exit 0} END {exit 1}'
+        netstat -lnt 2> /dev/null | awk -v p=":${port}$" '$4 ~ p {found = 1} END {exit !found}'
         return
     fi
     if command -v lsof > /dev/null 2>&1; then
         lsof -nP -iTCP:${port} -sTCP:LISTEN > /dev/null 2>&1 && return 0
     fi
     return 1
+}
+
+normalize_panel_port() {
+    local port="$1"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    # Strip leading zeros before bounding the length and doing arithmetic:
+    # Bash and the Go flag parser otherwise interpret leading zeros as octal.
+    port="${port#"${port%%[!0]*}"}"
+    [[ -n "$port" && ${#port} -le 5 ]] || return 1
+    ((10#$port <= 65535)) || return 1
+    printf '%s\n' "$port"
+}
+
+# Print only the selected decimal port to stdout; prompts/notices use stderr.
+select_panel_port() {
+    local confirm=n port attempt
+    if [[ "$NONINTERACTIVE" == 1 ]]; then
+        [[ -z "${XUI_PANEL_PORT+x}" ]] || confirm=y
+    else
+        while true; do
+            if ! IFS= read -rp "Would you like to customize the Panel Port settings? (If not, a random port will be applied) [y/N]: " confirm; then
+                echo 'Cannot read the panel port confirmation; aborting.' >&2
+                return 1
+            fi
+            confirm="${confirm#"${confirm%%[![:space:]]*}"}"
+            confirm="${confirm%"${confirm##*[![:space:]]}"}"
+            case "${confirm,,}" in
+                y | yes) break ;;
+                n | no | '') confirm=n; break ;;
+                *) echo 'Please answer yes or no (Enter defaults to No).' >&2 ;;
+            esac
+        done
+    fi
+
+    if [[ "$confirm" == n ]]; then
+        for ((attempt = 0; attempt < 100; attempt++)); do
+            if ! port=$(shuf -i 1024-62000 -n 1); then
+                echo 'Failed to generate a random panel port.' >&2
+                return 1
+            fi
+            if port=$(normalize_panel_port "$port") && ! is_port_in_use "$port"; then
+                echo "Generated random port: $port" >&2
+                printf '%s\n' "$port"
+                return 0
+            fi
+        done
+        echo 'Could not find an available random panel port; aborting.' >&2
+        return 1
+    fi
+
+    while true; do
+        if [[ "$NONINTERACTIVE" == 1 ]]; then
+            port="$XUI_PANEL_PORT"
+        elif ! read -rp 'Please set up the panel port: ' port; then
+            echo 'Cannot read the custom panel port; aborting.' >&2
+            return 1
+        fi
+        if ! port=$(normalize_panel_port "$port"); then
+            echo 'Invalid port. Enter a number between 1 and 65535.' >&2
+        elif is_port_in_use "$port"; then
+            echo "Port $port is already in use. Choose another panel port." >&2
+        else
+            echo "Your Panel Port is: $port" >&2
+            printf '%s\n' "$port"
+            return 0
+        fi
+        [[ "$NONINTERACTIVE" != 1 ]] || return 1
+    done
 }
 
 install_base() {
@@ -499,6 +634,60 @@ pg_ensure_hba_password_auth() {
     sudo -u postgres psql -tAc 'SELECT pg_reload_conf()' > /dev/null 2>&1 || true
 }
 
+# New installs get this PostgreSQL major from the official PGDG repository; distros or
+# CPU architectures PGDG does not build for fall back to the distribution's own package.
+PG_TARGET_MAJOR=18
+
+pg_has_debian_cluster() {
+    command -v pg_lsclusters > /dev/null 2>&1 && [[ -n "$(pg_lsclusters -h 2> /dev/null)" ]]
+}
+
+# Installs postgresql-${PG_TARGET_MAJOR} from apt.postgresql.org. On failure it removes the
+# repository it added, so an unsupported release cannot break later `apt-get update` runs.
+pg_apt_install_pgdg_server() {
+    local list added_lists=()
+    for list in /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg.sources; do
+        [[ -e "${list}" ]] || added_lists+=("${list}")
+    done
+    if apt-get install -y -q postgresql-common ca-certificates gnupg >&2 \
+        && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >&2 \
+        && apt-get install -y -q "postgresql-${PG_TARGET_MAJOR}" >&2; then
+        return 0
+    fi
+    for list in "${added_lists[@]}"; do
+        rm -f "${list}"
+    done
+    apt-get update >&2 || true
+    echo -e "${yellow}PostgreSQL ${PG_TARGET_MAJOR} is not available for this system; installing the distribution's PostgreSQL instead.${plain}" >&2
+    return 1
+}
+
+# Installs postgresql${PG_TARGET_MAJOR}-server from the PGDG yum repository (EL 8+ only); on
+# failure it undoes the repository and module changes it made. The caller runs initdb.
+pg_el_install_pgdg_server() {
+    local elver
+    elver=$(rpm -E %rhel 2> /dev/null)
+    [[ "${elver}" =~ ^[0-9]+$ && "${elver}" -ge 8 ]] && command -v dnf > /dev/null 2>&1 || return 1
+    [[ -f /var/lib/pgsql/data/PG_VERSION ]] && return 1
+    local added_repo=false
+    if ! rpm -q pgdg-redhat-repo > /dev/null 2>&1; then
+        if dnf install -y -q "https://download.postgresql.org/pub/repos/yum/reporpms/EL-${elver}-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm" >&2; then
+            added_repo=true
+            dnf -qy module disable postgresql > /dev/null 2>&1 || true
+        fi
+    fi
+    if rpm -q pgdg-redhat-repo > /dev/null 2>&1 \
+        && dnf install -y -q "postgresql${PG_TARGET_MAJOR}-server" "postgresql${PG_TARGET_MAJOR}-contrib" >&2; then
+        return 0
+    fi
+    if [[ "${added_repo}" == "true" ]]; then
+        dnf -qy module reset postgresql > /dev/null 2>&1 || true
+        dnf remove -y -q pgdg-redhat-repo >&2 || true
+    fi
+    echo -e "${yellow}PostgreSQL ${PG_TARGET_MAJOR} is not available for this system; installing the distribution's PostgreSQL instead.${plain}" >&2
+    return 1
+}
+
 install_postgres_local() {
     local pg_user pg_pass
     pg_pass=$(gen_random_string 24)
@@ -506,21 +695,27 @@ install_postgres_local() {
     local pg_host="127.0.0.1"
     local pg_port="5432"
 
+    local pg_service="postgresql"
     case "${release}" in
         ubuntu | debian | armbian)
-            apt-get update >&2 && apt-get install -y -q postgresql >&2 || return 1
-            ;;
-        fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol)
-            dnf install -y -q postgresql-server postgresql-contrib >&2 || return 1
-            [[ -d /var/lib/pgsql/data && -f /var/lib/pgsql/data/PG_VERSION ]] || postgresql-setup --initdb >&2 || return 1
-            ;;
-        centos)
-            if [[ "${VERSION_ID}" =~ ^7 ]]; then
-                yum install -y postgresql-server postgresql-contrib >&2 || return 1
-            else
-                dnf install -y -q postgresql-server postgresql-contrib >&2 || return 1
+            apt-get update >&2 || return 1
+            if pg_has_debian_cluster || ! pg_apt_install_pgdg_server; then
+                apt-get install -y -q postgresql >&2 || return 1
             fi
-            [[ -d /var/lib/pgsql/data && -f /var/lib/pgsql/data/PG_VERSION ]] || postgresql-setup --initdb >&2 || return 1
+            ;;
+        fedora | amzn | virtuozzo | rhel | almalinux | rocky | ol | centos)
+            if [[ "${release}" != "fedora" && "${release}" != "amzn" ]] && pg_el_install_pgdg_server; then
+                pg_service="postgresql-${PG_TARGET_MAJOR}"
+                [[ -f "/var/lib/pgsql/${PG_TARGET_MAJOR}/data/PG_VERSION" ]] \
+                    || "/usr/pgsql-${PG_TARGET_MAJOR}/bin/postgresql-${PG_TARGET_MAJOR}-setup" initdb >&2 || return 1
+            else
+                if [[ "${release}" == "centos" && "${VERSION_ID}" =~ ^7 ]]; then
+                    yum install -y postgresql-server postgresql-contrib >&2 || return 1
+                else
+                    dnf install -y -q postgresql-server postgresql-contrib >&2 || return 1
+                fi
+                [[ -d /var/lib/pgsql/data && -f /var/lib/pgsql/data/PG_VERSION ]] || postgresql-setup --initdb >&2 || return 1
+            fi
             ;;
         arch | manjaro | parch)
             pacman -Sy --noconfirm postgresql >&2 || return 1
@@ -550,7 +745,7 @@ install_postgres_local() {
     esac
 
     if [[ "${release}" != "alpine" ]]; then
-        systemctl enable --now postgresql >&2 || return 1
+        systemctl enable --now "${pg_service}" >&2 || return 1
     fi
 
     # Wait briefly for the server to accept connections.
@@ -656,32 +851,6 @@ install_acme() {
         echo -e "${green}acme.sh installed successfully${plain}"
     fi
     return 0
-}
-
-install_tuic_server() {
-    local target_arch=""
-    case "$(arch)" in
-        amd64|x86_64) target_arch="x86_64-unknown-linux-musl" ;;
-        arm64|aarch64) target_arch="aarch64-unknown-linux-musl" ;;
-        armv7|armv7l) target_arch="armv7-unknown-linux-musleabihf" ;;
-        386|i386|i686) target_arch="i686-unknown-linux-musl" ;;
-        armv6|armv6l|armv5|armv5l|s390x)
-            echo -e "${yellow}tuic-server does not provide prebuilt binaries for $(arch); TUIC inbounds will be unavailable on this machine${plain}"
-            return 0
-            ;;
-        *) return 0 ;;
-    esac
-
-    local tuic_url="https://github.com/EAimTY/tuic/releases/download/tuic-server-1.0.0/tuic-server-1.0.0-${target_arch}"
-    echo -e "${green}Installing tuic-server (${target_arch})...${plain}"
-    mkdir -p "${xui_folder}/bin"
-    if curl -fLR --connect-timeout 15 --retry 3 -o "${xui_folder}/bin/tuic-server" "${tuic_url}" && [[ -s "${xui_folder}/bin/tuic-server" ]]; then
-        chmod +x "${xui_folder}/bin/tuic-server"
-        echo -e "${green}tuic-server installed successfully${plain}"
-    else
-        rm -f "${xui_folder}/bin/tuic-server"
-        echo -e "${yellow}Failed to download tuic-server (optional), skipping${plain}"
-    fi
 }
 
 setup_ssl_certificate() {
@@ -795,18 +964,25 @@ setup_ip_certificate() {
     # Set reload command for auto-renewal (add || true so it doesn't fail during first install)
     local reloadCmd="systemctl restart x-ui 2>/dev/null || rc-service x-ui restart 2>/dev/null || true"
 
-    # Choose port for HTTP-01 listener (default 80, prompt override)
+    # LUCX-HOOK: ACME port prompt: 80 is forwarded by LucX, acme.sh gets a loopback port
     local WebPort=""
-    prompt_or_default WebPort "Port to use for ACME HTTP-01 listener (default 80): " "80" XUI_ACME_HTTP_PORT
-    WebPort="${WebPort:-80}"
-    if ! [[ "${WebPort}" =~ ^[0-9]+$ ]] || ((WebPort < 1 || WebPort > 65535)); then
-        echo -e "${red}Invalid port provided. Falling back to 80.${plain}"
-        WebPort=80
+    if lucx_acme_available; then
+        lucx_acme_prompt_port WebPort || return 1
+    else
+        # Choose port for HTTP-01 listener (default 80, prompt override)
+        local WebPort=""
+        prompt_or_default WebPort "Port to use for ACME HTTP-01 listener (default 80): " "80" XUI_ACME_HTTP_PORT
+        WebPort="${WebPort:-80}"
+        if ! [[ "${WebPort}" =~ ^[0-9]+$ ]] || ((WebPort < 1 || WebPort > 65535)); then
+            echo -e "${red}Invalid port provided. Falling back to 80.${plain}"
+            WebPort=80
+        fi
+        echo -e "${green}Using port ${WebPort} for standalone validation.${plain}"
+        if [[ "${WebPort}" -ne 80 ]]; then
+            echo -e "${yellow}Reminder: Let's Encrypt still connects on port 80; forward external port 80 to ${WebPort}.${plain}"
+        fi
     fi
-    echo -e "${green}Using port ${WebPort} for standalone validation.${plain}"
-    if [[ "${WebPort}" -ne 80 ]]; then
-        echo -e "${yellow}Reminder: Let's Encrypt still connects on port 80; forward external port 80 to ${WebPort}.${plain}"
-    fi
+    # END LUCX-HOOK
 
     # Ensure chosen port is available
     while true; do
@@ -841,14 +1017,16 @@ setup_ip_certificate() {
     ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force > /dev/null 2>&1
     [[ -n "${XUI_ACME_EMAIL:-}" ]] && ~/.acme.sh/acme.sh --register-account -m "${XUI_ACME_EMAIL}" > /dev/null 2>&1
 
-    ~/.acme.sh/acme.sh --issue \
+    # LUCX-HOOK: loopback listener + :80 forward hooks from lucx_acme_prompt_port
+    LUCX_ACME_LISTEN_PORT="${WebPort}" ~/.acme.sh/acme.sh --issue \
         ${domain_args} \
         --standalone \
         --server letsencrypt \
         --certificate-profile shortlived \
         --days 6 \
-        --httpport ${WebPort} \
+        --httpport ${WebPort} "${LUCX_ACME_ARGS[@]}" \
         --force
+    # END LUCX-HOOK
 
     if [ $? -ne 0 ]; then
         echo -e "${red}Failed to issue IP certificate${plain}"
@@ -991,16 +1169,23 @@ ssl_cert_issue() {
         mkdir -p "$certPath"
     fi
 
-    # get the port number for the standalone server
-    local WebPort=80
-    prompt_or_default WebPort "Please choose which port to use (default is 80): " "80" XUI_ACME_HTTP_PORT
-    if [[ -z ${WebPort} ]]; then
-        WebPort=80
-    elif [[ ! ${WebPort} =~ ^[1-9][0-9]*$ || ${WebPort} -gt 65535 ]]; then
-        echo -e "${yellow}Your input ${WebPort} is invalid, will use default port 80.${plain}"
-        WebPort=80
+    # LUCX-HOOK: ACME port prompt: 80 is forwarded by LucX, acme.sh gets a loopback port
+    local WebPort=""
+    if lucx_acme_available; then
+        lucx_acme_prompt_port WebPort || return 1
+    else
+        # get the port number for the standalone server
+        local WebPort=80
+        prompt_or_default WebPort "Please choose which port to use (default is 80): " "80" XUI_ACME_HTTP_PORT
+        if [[ -z ${WebPort} ]]; then
+            WebPort=80
+        elif [[ ! ${WebPort} =~ ^[1-9][0-9]*$ || ${WebPort} -gt 65535 ]]; then
+            echo -e "${yellow}Your input ${WebPort} is invalid, will use default port 80.${plain}"
+            WebPort=80
+        fi
+        echo -e "${green}Will use port: ${WebPort} to issue certificates. Please make sure this port is open.${plain}"
     fi
-    echo -e "${green}Will use port: ${WebPort} to issue certificates. Please make sure this port is open.${plain}"
+    # END LUCX-HOOK
 
     # Stop panel temporarily
     echo -e "${yellow}Stopping panel temporarily...${plain}"
@@ -1010,7 +1195,9 @@ ssl_cert_issue() {
         # issue the certificate
         ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force
         [[ -n "${XUI_ACME_EMAIL:-}" ]] && ~/.acme.sh/acme.sh --register-account -m "${XUI_ACME_EMAIL}" > /dev/null 2>&1
-        ~/.acme.sh/acme.sh --issue -d ${domain} $(acme_listen_flag) --standalone --httpport ${WebPort} --force
+        # LUCX-HOOK: loopback listener + :80 forward hooks from lucx_acme_prompt_port
+        LUCX_ACME_LISTEN_PORT="${WebPort}" ~/.acme.sh/acme.sh --issue -d ${domain} $(acme_listen_flag) --standalone --httpport ${WebPort} "${LUCX_ACME_ARGS[@]}" --force
+        # END LUCX-HOOK
         if [ $? -ne 0 ]; then
             echo -e "${red}Issuing certificate failed, please check logs.${plain}"
             rm -rf ~/.acme.sh/${domain} ~/.acme.sh/${domain}_ecc
@@ -1182,6 +1369,7 @@ prompt_and_setup_ssl() {
             else
                 echo -e "${red}SSL certificate setup failed for domain mode.${plain}"
                 SSL_HOST="${server_ip}"
+                SSL_SCHEME="http"
             fi
             ;;
         2)
@@ -1190,7 +1378,9 @@ prompt_and_setup_ssl() {
 
             # Confirm the auto-detected IP before issuing for it: with asymmetric
             # routing / multi-WAN the echo services can return a transit address.
-            if [[ "$NONINTERACTIVE" != "1" ]]; then
+            if [[ -n "${LUCX_BIND_IP:-}" ]]; then
+                echo -e "${green}Using requested IP ${server_ip} from --ip / LUCX_BIND_IP — confirmation skipped.${plain}"
+            elif [[ "$NONINTERACTIVE" != "1" ]]; then
                 local ip_confirm=""
                 read -rp "Is ${server_ip} the correct incoming public IPv4 address for this server? [Default y]: " ip_confirm
                 if [[ -n "$ip_confirm" && "$ip_confirm" != "y" && "$ip_confirm" != "Y" ]]; then
@@ -1225,6 +1415,7 @@ prompt_and_setup_ssl() {
             else
                 echo -e "${red}✗ IP certificate setup failed. Please check port 80 is open.${plain}"
                 SSL_HOST="${server_ip}"
+                SSL_SCHEME="http"
             fi
             ;;
         3)
@@ -1335,9 +1526,23 @@ prompt_and_setup_ssl() {
 }
 
 config_after_install() {
-    local existing_hasDefaultCredential=$(${xui_folder}/x-ui setting -show true | grep -Eo 'hasDefaultCredential: .+' | awk '{print $2}')
-    local existing_webBasePath=$(${xui_folder}/x-ui setting -show true | grep -Eo 'webBasePath: .+' | awk '{print $2}' | sed 's#^/##')
-    local existing_port=$(${xui_folder}/x-ui setting -show true | grep -Eo 'port: .+' | awk '{print $2}')
+    local settings existing_webBasePath
+    if ! settings=$("${xui_folder}/x-ui" setting -show true) ||
+        ! existing_webBasePath=$(printf '%s\n' "$settings" | awk '
+            /^get .* failed, error info:/ { failed = 1 }
+            /^hasDefaultCredential: (true|false)$/ { credentials++ }
+            /^port: [0-9]+$/ { ports++ }
+            /^webBasePath:/ { paths++; sub(/^webBasePath: ?/, ""); path = $0 }
+            END {
+                if (failed || credentials != 1 || ports != 1 || paths != 1 || (path != "" && path !~ /^\//)) exit 1
+                print path
+            }'); then
+        echo -e "${red}Unable to read webBasePath; leaving existing settings unchanged.${plain}" >&2
+        return 1
+    fi
+    existing_webBasePath=${existing_webBasePath#/}
+    local existing_hasDefaultCredential=$(printf '%s\n' "$settings" | awk '/^hasDefaultCredential: / {print $2}')
+    local existing_port=$(printf '%s\n' "$settings" | awk '/^port: / {print $2}')
     # Properly detect empty cert by checking if cert: line exists and has content after it
     local existing_cert=$(${xui_folder}/x-ui setting -getCert true | grep 'cert:' | awk -F': ' '{print $2}' | tr -d '[:space:]')
     local URL_lists=(
@@ -1349,15 +1554,22 @@ config_after_install() {
         "https://check-host.net/ip"
     )
     local server_ip=""
-    for ip_address in "${URL_lists[@]}"; do
-        local response=$(curl -s -w "\n%{http_code}" --max-time 3 "${ip_address}" 2> /dev/null)
-        local http_code=$(echo "$response" | tail -n1)
-        local ip_result=$(echo "$response" | head -n-1 | tr -d '[:space:]"')
-        if [[ "${http_code}" == "200" && "${ip_result}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            server_ip="${ip_result}"
-            break
-        fi
-    done
+    if [[ -n "${LUCX_BIND_IP:-}" ]]; then
+        # Caller picked the IP (--ip / LUCX_BIND_IP): multi-IP VPS where the
+        # default-route egress IP is not the one the domain or cert points at.
+        server_ip="${LUCX_BIND_IP:-}"
+        echo -e "${green}Using requested IP ${server_ip} (--ip / LUCX_BIND_IP).${plain}"
+    else
+        for ip_address in "${URL_lists[@]}"; do
+            local response=$(curl -s -w "\n%{http_code}" --max-time 3 "${ip_address}" 2> /dev/null)
+            local http_code=$(echo "$response" | tail -n1)
+            local ip_result=$(echo "$response" | head -n-1 | tr -d '[:space:]"')
+            if [[ "${http_code}" == "200" && "${ip_result}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                server_ip="${ip_result}"
+                break
+            fi
+        done
+    fi
 
     if [[ -z "$server_ip" ]]; then
         if [[ "$NONINTERACTIVE" == "1" ]]; then
@@ -1377,7 +1589,7 @@ config_after_install() {
         fi
     fi
 
-    if [[ ${#existing_webBasePath} -lt 4 ]]; then
+    if [[ -z "$existing_webBasePath" ]]; then
         if [[ "$existing_hasDefaultCredential" == "true" ]]; then
             local config_webBasePath="${XUI_WEB_BASE_PATH:-$(gen_random_string 18)}"
             local config_username="${XUI_USERNAME:-$(gen_random_string 10)}"
@@ -1403,17 +1615,7 @@ config_after_install() {
             fi
             if [[ "$db_choice" == "2" ]]; then
                 local xui_env_file
-                case "${release}" in
-                    ubuntu | debian | armbian)
-                        xui_env_file="/etc/default/x-ui"
-                        ;;
-                    arch | manjaro | parch | alpine)
-                        xui_env_file="/etc/conf.d/x-ui"
-                        ;;
-                    *)
-                        xui_env_file="/etc/sysconfig/x-ui"
-                        ;;
-                esac
+                xui_env_file=$(xui_env_file_path)
 
                 local xui_dsn=""
                 local pg_mode=""
@@ -1512,26 +1714,20 @@ EOF
                 fi
             fi
 
-            if [[ "$NONINTERACTIVE" == "1" ]]; then
-                if [[ -n "${XUI_PANEL_PORT:-}" ]]; then
-                    config_port="${XUI_PANEL_PORT}"
-                    echo -e "${yellow}Your Panel Port is: ${config_port}${plain}"
-                else
-                    config_port=$(shuf -i 1024-62000 -n 1)
-                    echo -e "${yellow}Generated random port: ${config_port}${plain}"
-                fi
-            else
-                read -rp "Would you like to customize the Panel Port settings? (If not, a random port will be applied) [y/n]: " config_confirm
-                if [[ "${config_confirm}" == "y" || "${config_confirm}" == "Y" ]]; then
-                    read -rp "Please set up the panel port: " config_port
-                    echo -e "${yellow}Your Panel Port is: ${config_port}${plain}"
-                else
-                    config_port=$(shuf -i 1024-62000 -n 1)
-                    echo -e "${yellow}Generated random port: ${config_port}${plain}"
-                fi
-            fi
+            config_port=$(select_panel_port) || exit 1
 
-            ${xui_folder}/x-ui setting -username "${config_username}" -password "${config_password}" -port "${config_port}" -webBasePath "${config_webBasePath}"
+            local settings_output settings_status=0
+            settings_output=$("${xui_folder}/x-ui" setting -username "${config_username}" -password "${config_password}" -port "${config_port}" -webBasePath "${config_webBasePath}" 2>&1) || settings_status=$?
+            printf '%s\n' "$settings_output"
+            # Released CLIs may print a settings/database error and still exit 0.
+            # Require all three existing success messages before claiming success.
+            if [[ "$settings_status" != 0 ]] ||
+                ! grep -Fxq "Port set successfully: ${config_port}" <<< "$settings_output" ||
+                ! grep -Fxq 'Username and password updated successfully' <<< "$settings_output" ||
+                ! grep -Fxq 'Base URI path set successfully' <<< "$settings_output"; then
+                echo 'Failed to configure panel settings; installation aborted.' >&2
+                exit 1
+            fi
 
             echo ""
             echo -e "${green}═══════════════════════════════════════════${plain}"
@@ -1605,7 +1801,7 @@ EOF
                 "${config_webBasePath}" "${SSL_SCHEME}" "${SSL_HOST}" "${config_apiToken}" "${db_type_out}"
         else
             local config_webBasePath=$(gen_random_string 18)
-            echo -e "${yellow}WebBasePath is missing or too short. Generating a new one...${plain}"
+            echo -e "${yellow}WebBasePath is missing or set to root. Generating a new one...${plain}"
             ${xui_folder}/x-ui setting -webBasePath "${config_webBasePath}"
             echo -e "${green}New WebBasePath: ${config_webBasePath}${plain}"
 
@@ -1668,35 +1864,189 @@ EOF
     ${xui_folder}/x-ui migrate
 }
 
-# setup_fail2ban auto-installs and configures fail2ban for the IP Limit feature
-# by invoking the freshly installed x-ui CLI. IP Limit is load-bearing on
-# fail2ban (without it the panel disables the limitIp field and zeroes existing
-# limits), so a fresh install should make it work out of the box, just like the
-# Docker image already does. Non-fatal by design: a fail2ban failure must never
-# abort the panel install.
+xui_env_file_path() {
+    case "$release" in
+        ubuntu | debian | armbian) printf '/etc/default/x-ui\n' ;;
+        arch | manjaro | parch | alpine) printf '/etc/conf.d/x-ui\n' ;;
+        *) printf '/etc/sysconfig/x-ui\n' ;;
+    esac
+}
+
+load_xui_env() {
+    local envfile="${1:-}"
+    [[ -n "$envfile" ]] || envfile=$(xui_env_file_path)
+    if [[ -r "$envfile" ]]; then
+        set -a
+        # shellcheck disable=SC1090
+        source "$envfile"
+        set +a
+    fi
+}
+
+# Delegate only to releases that can honor and persist the administrator's choice.
 setup_fail2ban() {
-    if [[ -n "${XUI_ENABLE_FAIL2BAN+x}" && "${XUI_ENABLE_FAIL2BAN}" != "true" ]]; then
-        echo -e "${yellow}XUI_ENABLE_FAIL2BAN=${XUI_ENABLE_FAIL2BAN}, skipping Fail2ban auto-setup.${plain}"
+    if [[ ! -x /usr/bin/x-ui ]] || ! grep -Fq 'setup_fail2ban_for_lifecycle()' /usr/bin/x-ui; then
+        echo -e "${yellow}This release does not support the persistent IP Limit setup policy. Skipping automatic setup.${plain}"
         return 0
     fi
+    if ! /usr/bin/x-ui setup-fail2ban "${1:-install}"; then
+        echo -e "${yellow}Fail2ban setup did not finish. Use the IP Limit menu to check its configuration.${plain}"
+    fi
+    return 0
+}
 
-    if [[ ! -x /usr/bin/x-ui ]]; then
-        echo -e "${yellow}x-ui CLI not found; skipping Fail2ban auto-setup.${plain}"
+# Major version of the local systemd, 0 when it cannot be determined. The
+# SystemCallFilter=@system-service group only exists from systemd 239 on (other
+# @-named groups exist since 231); on older versions an unknown group is not
+# ignored safely, the filter stays in force and leaves a whitelist the panel
+# cannot run under.
+_xui_systemd_major_version() {
+    local version=""
+    if command -v systemctl > /dev/null 2>&1; then
+        version="$(systemctl --version 2>/dev/null | awk 'NR == 1 {print $2}')"
+    fi
+    if [[ ! "$version" =~ ^[0-9]+$ ]]; then
+        echo 0
         return 0
     fi
+    echo "$version"
+}
 
-    # Scripts older than v3.4.0 have no setup-fail2ban and exit 0 from the
-    # usage banner, which would read as success here.
-    if ! grep -q '"setup-fail2ban")' /usr/bin/x-ui; then
-        echo -e "${yellow}This x-ui.sh predates 'x-ui setup-fail2ban'; skipping Fail2ban auto-setup.${plain}"
-        return 0
+# The shipped units list hardening that older systemd does not know: the
+# directive is logged and ignored at load time rather than rejected, so the
+# panel still starts, only without that protection. Each entry is the systemd
+# release that introduced the directive (systemd.exec(5)); everything else in
+# the unit predates the oldest systemd install.sh supports (CentOS 7 has 219).
+# SystemCallFilter= is listed because the drop-in only writes it from 239 on.
+_xui_warn_unsupported_hardening() {
+    local version entry missing=""
+    version="$(_xui_systemd_major_version)"
+    [[ "$version" -gt 0 ]] || return 0
+    for entry in RestrictRealtime:231 ReadWritePaths:231 ProtectKernelTunables:232 \
+        ProtectKernelModules:232 RestrictNamespaces:233 LockPersonality:235 \
+        SystemCallFilter:239 ProtectHostname:242 RestrictSUIDSGID:242 \
+        ProtectKernelLogs:244 ProtectClock:245; do
+        if [[ "$version" -lt "${entry##*:}" ]]; then
+            missing="${missing:+$missing, }${entry%%:*} (${entry##*:})"
+        fi
+    done
+    [[ -n "$missing" ]] || return 0
+    echo -e "${yellow}Note: systemd ${version} ignores part of the hardening in x-ui.service; the panel still starts.${plain}"
+    echo "      Not applied, needs a newer systemd: ${missing}."
+    if [[ "$version" -lt 231 ]]; then
+        echo "      The panel's folders stay writable through ReadWriteDirectories=, the alias this script installs."
     fi
+    echo "      The rest of the hardening is in force. Upgrade systemd to apply the above."
+    return 0
+}
 
-    echo -e "${green}Setting up Fail2ban for the IP Limit feature...${plain}"
-    if /usr/bin/x-ui setup-fail2ban; then
-        echo -e "${green}Fail2ban setup complete.${plain}"
-    else
-        echo -e "${yellow}Fail2ban setup did not finish; IP Limit stays disabled until you run 'x-ui' and open the IP Limit menu. Continuing.${plain}"
+# ProtectSystem=full makes /usr, /boot, /efi and /etc read-only. ProtectSystem=
+# strict would make the whole hierarchy read-only (only the kernel API
+# filesystems stay as they are), and that would break the panel's own use of
+# /tmp. The panel's stores are configurable (XUI_DB_FOLDER, XUI_LOG_FOLDER,
+# XUI_BIN_FOLDER), and XUI_MAIN_FOLDER is the folder install.sh/update.sh place
+# the files in -- the unit's WorkingDirectory on a stock install, and what a
+# relative XUI_BIN_FOLDER is resolved against. So a hard-coded list in the unit
+# either misses a relocated store -- the panel then cannot write its own SQLite
+# database and sits in a Restart=on-failure loop -- or forces the operator to
+# edit a file that every install/update overwrites from the release tarball.
+# install.sh and update.sh therefore regenerate the drop-in from the folders
+# actually in use, and the unit's own ReadWritePaths only carry the
+# plain-install defaults. A relocated store means re-running install or update:
+# the drop-in is only written here. The AWG config folder (/etc/amnezia) is
+# appended unconditionally -- it is the panel's own sidecar store.
+_xui_service_write_paths_dropin() {
+    # $1 is the env file to resolve the XUI_* folders from; callers pass nothing
+    # and get the OS-specific path the unit itself uses.
+    local env_file="${1:-}"
+    local dropin_dir dropin temp_file
+    local db_folder log_folder bin_folder main_folder
+    local path line="" whitespace_paths="" seen_paths="" escaped_path
+
+    load_xui_env "$env_file"
+
+    # XUI_* wins over the script's own default: the unit hands that same env
+    # file to the panel through EnvironmentFile=, so these are the folders it
+    # will actually use.
+    main_folder="${XUI_MAIN_FOLDER:-${xui_folder}}"
+    db_folder="${XUI_DB_FOLDER:-/etc/x-ui}"
+    log_folder="${XUI_LOG_FOLDER:-/var/log/x-ui}"
+    # An empty XUI_BIN_FOLDER resolves to "bin" relative to the panel's working
+    # directory, which the unit sets to the main folder.
+    bin_folder="${XUI_BIN_FOLDER:-bin}"
+    if [[ "$bin_folder" != /* ]]; then
+        bin_folder="${main_folder%/}/${bin_folder#./}"
+    fi
+    # LUCX-HOOK: AWG confs under /etc/amnezia. Masking writes UFW rules under /etc/ufw and /etc/default/ufw.
+    local awg_config_dir="/etc/amnezia"
+    local ufw_config_dir="/etc/ufw"
+    local ufw_default_dir="/etc/default/ufw"
+    for path in "$db_folder" "$log_folder" "$bin_folder" "$main_folder" "$awg_config_dir" "$ufw_config_dir" "$ufw_default_dir"; do
+    # END LUCX-HOOK
+        [[ "$path" == /* ]] || continue
+        # ReadWritePaths= is a whitespace-separated list, and a folder whose
+        # name contains whitespace cannot be written into it without relying on
+        # quoting. A wrong entry makes systemd reject the whole drop-in and the
+        # panel would not start, so leave such a folder out and say so instead.
+        if [[ "$path" != "${path//[[:space:]]/}" ]]; then
+            whitespace_paths="${whitespace_paths:+$whitespace_paths }$path"
+            continue
+        fi
+        case " $seen_paths " in
+            *" $path "*) continue ;;
+        esac
+        seen_paths="${seen_paths}${seen_paths:+ }$path"
+        # systemd expands %-specifiers in unit files, so a folder name carrying
+        # a literal % has to be written as %%, or the entry stops naming the
+        # folder systemd is meant to keep writable.
+        escaped_path="${path//%/%%}"
+        line="${line} -${escaped_path}"
+    done
+    if [[ -n "$whitespace_paths" ]]; then
+        echo "Warning: these folders contain whitespace and were left out of" >&2
+        echo "         10-xui-sandbox.conf: $whitespace_paths" >&2
+        echo "         The panel cannot write to them under the unit's sandbox." >&2
+    fi
+    line="${line# }"
+    [[ -n "$line" ]] || return 1
+
+    dropin_dir="${xui_service}/x-ui.service.d"
+    dropin="${dropin_dir}/10-xui-sandbox.conf"
+    temp_file="${dropin}.tmp.$$"
+
+    mkdir -p "$dropin_dir" || return 1
+    cat > "$temp_file" << EOF
+# Regenerated by install.sh/update.sh on every install and update: edits here
+# are lost, and the list only reflects the XUI_* variables read from
+# ${env_file} at that moment. Re-run install/update after moving a store.
+# It lists the folders the panel writes to. Put local additions in their own
+# drop-in, for example 20-x-ui-local.conf, which nothing here touches.
+[Service]
+ReadWritePaths=${line}
+ReadWriteDirectories=${line}
+# Repeat the full set: a drop-in CapabilityBoundingSet replaces the unit list.
+# CAP_SETUID/CAP_SETGID: mtproxy setgroups()+setuid() to lucx-mtproxy.
+# CAP_CHOWN: the routed anytls child runs under that uid and reads its
+# cert/key copies and data dir, so the panel chowns them.
+# CAP_KILL: the panel stops/signals sidecars that run under that uid.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL
+EOF
+    if [[ "$(_xui_systemd_major_version)" -ge 239 ]]; then
+        cat >> "$temp_file" << 'EOF'
+# @system-service needs systemd >= 239; on older versions the unknown group
+# would leave the panel with a filter it cannot start under (x-ui.service.*).
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+EOF
+    fi
+    if [[ ! -s "$temp_file" ]]; then
+        rm -f "$temp_file"
+        return 1
+    fi
+    chmod 644 "$temp_file"
+    mv -f "$temp_file" "$dropin" || { rm -f "$temp_file"; return 1; }
+    if command -v systemctl > /dev/null 2>&1; then
+        systemctl daemon-reload > /dev/null 2>&1 || true
     fi
     return 0
 }
@@ -1732,6 +2082,16 @@ _install_xui_service_unit() {
         rm -f "$temp_file"
         return 1
     fi
+    if ! _xui_service_write_paths_dropin; then
+        echo -e "${yellow}Warning: could not refresh ${xui_service}/x-ui.service.d/10-xui-sandbox.conf.${plain}"
+        echo -e "${yellow}If XUI_DB_FOLDER or XUI_LOG_FOLDER points outside /etc/x-ui and /var/log/x-ui, the panel may not be able to write to it under ProtectSystem=full.${plain}"
+    fi
+    _xui_warn_unsupported_hardening
+    # LUCX-HOOK: panel cannot useradd under ProtectSystem=full (/etc/passwd is read-only).
+    if ! id lucx-mtproxy >/dev/null 2>&1; then
+        useradd -r -M -N -s /usr/sbin/nologin lucx-mtproxy >/dev/null 2>&1 || true
+    fi
+    # END LUCX-HOOK
     return 0
 }
 
@@ -1741,13 +2101,13 @@ _install_xui_service_unit() {
 # fails with "Failed to fetch x-ui version"), and falls back to the API.
 resolve_latest_tag() {
     local url tag
-    url=$(curl -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/AlexeyLCP/lucx-ui/releases/latest" 2>/dev/null)
+    url=$(curl -sSLI -o /dev/null -w '%{url_effective}' --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://github.com/samur005/lucx-ui-samur005/releases/latest" 2>/dev/null)
     tag=${url##*/tag/}
     if [[ "$tag" != "$url" && -n "$tag" && "$tag" != "latest" ]]; then
         echo "$tag"
         return 0
     fi
-    curl -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/AlexeyLCP/lucx-ui/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+    curl -Ls --retry 5 --retry-delay 3 --connect-timeout 15 --max-time 60 "https://api.github.com/repos/samur005/lucx-ui-samur005/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
 }
 
 # Releases publish <asset>.sha256 next to each archive. A mismatch or a failed
@@ -1786,7 +2146,7 @@ require_repo_files() {
     shift
     [[ "${ref}" == "main" ]] && return 0
     for name in "$@"; do
-        status=$(curl -sIL --retry 3 --connect-timeout 15 -o /dev/null -w '%{http_code}' "https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/${ref}/${name}")
+        status=$(curl -sIL --retry 3 --connect-timeout 15 -o /dev/null -w '%{http_code}' "https://raw.githubusercontent.com/samur005/lucx-ui-samur005/${ref}/${name}")
         if [[ "${status}" != "200" ]]; then
             echo -e "${red}${name} is not available for ${ref} (HTTP ${status})${plain}"
             echo -e "${red}Install a release that ships it, or 'dev' for the rolling build. Your existing installation has not been touched.${plain}"
@@ -1797,6 +2157,11 @@ require_repo_files() {
 
 install_x-ui() {
     cd ${xui_folder%/x-ui}/
+    local fail2ban_mode=install
+    if [[ -x "${xui_folder}/x-ui" ]]; then
+        fail2ban_mode=update
+    fi
+    load_xui_env
 
     # Download resources
     if [ $# == 0 ]; then
@@ -1806,7 +2171,7 @@ install_x-ui() {
             exit 1
         fi
         echo -e "Got x-ui latest version: ${tag_version}, beginning the installation..."
-        curl -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o ${xui_folder}-linux-$(arch).tar.gz https://github.com/AlexeyLCP/lucx-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz
+        curl -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o ${xui_folder}-linux-$(arch).tar.gz https://github.com/samur005/lucx-ui-samur005/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz
         if [[ $? -ne 0 ]]; then
             echo -e "${red}Downloading x-ui failed, please be sure that your server can access GitHub ${plain}"
             exit 1
@@ -1816,7 +2181,7 @@ install_x-ui() {
             echo -e "${red}Downloaded x-ui release archive is empty${plain}"
             exit 1
         fi
-        verify_release_checksum "https://github.com/AlexeyLCP/lucx-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz" "${xui_folder}-linux-$(arch).tar.gz"
+        verify_release_checksum "https://github.com/samur005/lucx-ui-samur005/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz" "${xui_folder}-linux-$(arch).tar.gz"
     else
         tag_version=$1
         # The rolling dev channel ships under a fixed, non-semver tag that is
@@ -1835,7 +2200,7 @@ install_x-ui() {
             fi
         fi
 
-        url="https://github.com/AlexeyLCP/lucx-ui/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
+        url="https://github.com/samur005/lucx-ui-samur005/releases/download/${tag_version}/x-ui-linux-$(arch).tar.gz"
         echo -e "Beginning to install x-ui ${tag_version}"
         curl -fLR --retry 5 --retry-delay 3 --connect-timeout 15 --speed-limit 1 --speed-time 300 -o ${xui_folder}-linux-$(arch).tar.gz ${url}
         if [[ $? -ne 0 ]]; then
@@ -1862,7 +2227,7 @@ install_x-ui() {
     require_repo_files "${script_ref}" "${required_files[@]}"
     local xui_script_temp="/usr/bin/x-ui-temp.$$"
     rm -f "${xui_script_temp}"
-    curl -fLRo "${xui_script_temp}" "https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/${script_ref}/x-ui.sh"
+    curl -fLRo "${xui_script_temp}" "https://raw.githubusercontent.com/samur005/lucx-ui-samur005/${script_ref}/x-ui.sh"
     if [[ $? -ne 0 ]]; then
         rm -f "${xui_script_temp}"
         echo -e "${red}Failed to download x-ui.sh${plain}"
@@ -1936,6 +2301,7 @@ install_x-ui() {
     chmod +x x-ui.sh
     # LUCX-HOOK: geo before panel start. Slim tarball left first start without .dat.
     lucx_fetch_geofiles bin || echo -e "${yellow}geodata incomplete — update later via x-ui menu${plain}"
+    lucx_fetch_ipdb
     # END LUCX-HOOK
 
     # Check the system's architecture and rename the file accordingly.
@@ -1955,11 +2321,6 @@ install_x-ui() {
     elif [[ -f bin/mtg-linux-$(arch) ]]; then
         chmod +x bin/mtg-linux-$(arch)
     fi
-    if [[ -f bin/tuic-server ]]; then
-        chmod +x bin/tuic-server
-    else
-        install_tuic_server
-    fi
 
     # Restore anything from the old bin/ that the fresh release doesn't ship
     # (custom geoip/geosite files, or anything else an admin hand-placed
@@ -1978,7 +2339,7 @@ install_x-ui() {
         while IFS= read -r -d '' f; do
             local rel="${f#"${custom_bin_backup}"/}"
             case "${rel}" in
-                config.json | mtproto | mtproto/* | tuic | tuic/*) continue ;;
+                config.json | mtproto | mtproto/* | tuic | tuic/* | tuic-server | tuic-server-*) continue ;;
             esac
             if [[ ! -e "bin/${rel}" ]]; then
                 mkdir -p "bin/$(dirname "${rel}")"
@@ -1994,6 +2355,17 @@ install_x-ui() {
     fi
     trap - EXIT INT TERM
 
+    # LUCX-HOOK: normalize ownership of the fresh tree. The release tarball
+    # stores the CI runner's uid (GitHub packs it as user "runner", and tar
+    # extraction as root keeps --same-owner), while the sandboxed panel has no
+    # CAP_FOWNER and cannot chmod a foreign-owned sidecar binary -- every
+    # reconcile then fails with "chmod ... operation not permitted". Runs
+    # after the cp -a restore above, which also preserves ownership.
+    chown -R root:root . 2> /dev/null
+
+    rm -f bin/tuic-server bin/tuic-server-* > /dev/null 2>&1 || true
+    rm -rf bin/tuic > /dev/null 2>&1 || true
+
     # Update x-ui cli and se set permission
     mv -f "${xui_script_temp}" /usr/bin/x-ui
     if [[ $? -ne 0 ]]; then
@@ -2004,6 +2376,7 @@ install_x-ui() {
     chmod +x /usr/bin/x-ui
     mkdir -p /var/log/x-ui
     config_after_install
+    setup_fail2ban "$fail2ban_mode"
 
     # Etckeeper compatibility
     if [ -d "/etc/.git" ]; then
@@ -2022,7 +2395,7 @@ install_x-ui() {
     if [[ $release == "alpine" ]]; then
         xui_rc_temp="/etc/init.d/x-ui.tmp.$$"
         rm -f "${xui_rc_temp}"
-        curl -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/${script_ref}/x-ui.rc"
+        curl -fLRo "${xui_rc_temp}" "https://raw.githubusercontent.com/samur005/lucx-ui-samur005/${script_ref}/x-ui.rc"
         if [[ $? -ne 0 ]]; then
             rm -f "${xui_rc_temp}"
             echo -e "${red}Failed to download x-ui.rc${plain}"
@@ -2041,7 +2414,7 @@ install_x-ui() {
         fi
         chmod +x /etc/init.d/x-ui
         rc-update add x-ui
-        rc-service x-ui start
+        rc-service x-ui restart
     else
         # Install systemd service file
         service_installed=false
@@ -2087,13 +2460,13 @@ install_x-ui() {
             echo -e "${yellow}Service files not found in tar.gz, downloading from GitHub...${plain}"
             case "${release}" in
                 ubuntu | debian | armbian)
-                    service_unit_url="https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/${script_ref}/x-ui.service.debian"
+                    service_unit_url="https://raw.githubusercontent.com/samur005/lucx-ui-samur005/${script_ref}/x-ui.service.debian"
                     ;;
                 arch | manjaro | parch)
-                    service_unit_url="https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/${script_ref}/x-ui.service.arch"
+                    service_unit_url="https://raw.githubusercontent.com/samur005/lucx-ui-samur005/${script_ref}/x-ui.service.arch"
                     ;;
                 *)
-                    service_unit_url="https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/${script_ref}/x-ui.service.rhel"
+                    service_unit_url="https://raw.githubusercontent.com/samur005/lucx-ui-samur005/${script_ref}/x-ui.service.rhel"
                     ;;
             esac
 
@@ -2110,16 +2483,25 @@ install_x-ui() {
             chmod 644 ${xui_service}/x-ui.service > /dev/null 2>&1
             systemctl daemon-reload
             systemctl enable x-ui
-            systemctl start x-ui
+            systemctl restart x-ui
         else
             echo -e "${red}Failed to install x-ui.service file${plain}"
             exit 1
         fi
     fi
 
-    # IP Limit relies on fail2ban; install + configure it now so the feature
-    # works out of the box (no-op when XUI_ENABLE_FAIL2BAN=false). Never fatal.
-    setup_fail2ban
+    # LUCX-HOOK: best-effort host tuning (issue #215): QUIC/UDP sysctl buffers
+    # + x-ui LimitNOFILE drop-in. Idempotent, never fatal; opt-out with
+    # LUCX_HOST_TUNE=0. (fail2ban is configured right after migration now.)
+    if [[ "${LUCX_HOST_TUNE:-1}" != "0" && -f "${xui_folder}/bin/lucx-host-tune.sh" ]]; then
+        echo "Host tuning (sysctl buffers, file limits)..."
+        bash "${xui_folder}/bin/lucx-host-tune.sh" || echo -e "${yellow}Host tuning skipped - run it later: bash ${xui_folder}/bin/lucx-host-tune.sh${plain}"
+    fi
+    # END LUCX-HOOK
+
+    # LUCX-HOOK: existing :80 standalone certs move to the forwarded ACME scheme
+    [[ -f "${xui_folder}/bin/lucx-acme.sh" ]] && bash "${xui_folder}/bin/lucx-acme.sh" migrate
+    # END LUCX-HOOK
 
     # LUCX-HOOK: AWG kernel module on fresh install (lucx.131; lost in v3.8 overlay).
     # Never fatal. lucx.145 no-ops when marker SHA already matches.
@@ -2174,7 +2556,12 @@ install_x-ui() {
             echo -e "${yellow}Reboot the host manually so the amneziawg module loads.${plain}"
         fi
     fi
-    lucx_save_source
+    # Fork bookkeeping (SourceCraft install-source marker). Guarded with
+    # command -v: regression harnesses extract only some functions, so the
+    # helper may be absent there.
+    if command -v lucx_save_source >/dev/null 2>&1; then
+        lucx_save_source
+    fi
     # END LUCX-HOOK
 }
 

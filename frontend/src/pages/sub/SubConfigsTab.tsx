@@ -11,24 +11,25 @@ import SubQrButton from './SubQrButton';
 
 interface SubConfigsTabProps {
   links: string[];
+  linkRemarks?: string[];
   onCopy: (value: string, toast?: string) => void;
 }
 
-export default function SubConfigsTab({ links, onCopy }: SubConfigsTabProps) {
+export default function SubConfigsTab({ links, linkRemarks = [], onCopy }: SubConfigsTabProps) {
   const { t } = useTranslation();
 
   return (
     <div className="sub-rows">
       <div className="sub-configs-bar">
         <Button
-          icon={<CopyOutlined />}
+          icon={<CopyOutlined aria-hidden />}
           onClick={() => onCopy(links.join('\n'), t('subscription.copyAllConfigsCopied'))}
         >
           {t('subscription.copyAllConfigs')}
         </Button>
       </div>
       {displaySubLinks(links).map(({ link, parts }, idx) => {
-        const rowTitle = parts?.remark || `Link ${idx + 1}`;
+        const rowTitle = parts?.remark || linkRemarks[idx] || `Link ${idx + 1}`;
         const isWireguardLink = link.startsWith('wireguard://') || link.startsWith('wg://');
         const isAmneziawgLink = link.startsWith('vpn://');
         return (
@@ -40,7 +41,7 @@ export default function SubConfigsTab({ links, onCopy }: SubConfigsTabProps) {
               </span>
               <div className="sub-row-actions">
                 <Button
-                  icon={<CopyOutlined />}
+                  icon={<CopyOutlined aria-hidden />}
                   onClick={() => onCopy(link)}
                   aria-label={t('copy')}
                   title={t('copy')}

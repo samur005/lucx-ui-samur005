@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AutoComplete,
@@ -19,28 +19,31 @@ import {
   Typography,
   message,
 } from 'antd';
-import {
-  DeleteOutlined,
-  EyeOutlined,
-  PlusOutlined,
-  ReloadOutlined,
-  RetweetOutlined,
-} from '@ant-design/icons';
+import { EyeOutlined, HistoryOutlined, ReloadOutlined, RetweetOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
-import { Controller, FormProvider, useForm, useWatch, useFieldArray } from 'react-hook-form';
+import { FormProvider, useForm, useWatch, type FieldPath } from 'react-hook-form';
 
 import { HttpUtil, IntlUtil, RandomUtil, Wireguard } from '@/utils';
 import { formatInboundLabel } from '@/lib/inbounds/label';
 import { generateMtprotoSecret } from '@/lib/xray/inbound-defaults';
 import { normalizeClientIps, type ClientIpInfo } from '@/lib/clients/ip-log';
-import { resolveExternalLinkExpiry } from '@/lib/clients/external-link';
+import { ExternalLinksFormSchema, type ExternalLinkRow } from '@/schemas/external-link';
+import ClientExternalLinksFields from './ClientExternalLinksFields';
 import { useDatepicker } from '@/hooks/useDatepicker';
+import { useCoarsePointer } from '@/hooks/useCoarsePointer';
 import { useClientHwids } from '@/hooks/useClientHwids';
-import { DateTimePicker, SelectAllClearButtons } from '@/components/form';
-import { FormField } from '@/components/form/rhf';
+import { useRawHostsQuery } from '@/api/queries/useRawHostsQuery';
+import { DateTimePicker, SelectAllClearButtons, selectTagRender } from '@/components/form';
+import { FormField, rhfZodValidate } from '@/components/form/rhf';
 import ClientHwidListModal from '@/components/clients/ClientHwidList';
+import ClientUsageHistoryModal from '@/components/clients/ClientUsageHistoryModal';
 import { TLS_FLOW_CONTROL, TRAFFIC_RESETS } from '@/schemas/primitives';
+import {
+  OptionalAmneziaWGKeepAliveInputSchema,
+  OptionalNumericKeepAliveInputSchema,
+  keepAliveInputValue,
+} from '@/schemas/primitives/keepalive';
 import type {
   ClientRecord,
   InboundOption,
@@ -48,6 +51,7 @@ import type {
   ExternalLinkInput,
 } from '@/hooks/useClients';
 import { useFail2banStatusQuery, getLimitIpNotice } from '@/api/queries/useFail2banStatusQuery';
+import ClientRenewalFields from './ClientRenewalFields';
 import { ClientFormSchema, ClientCreateFormSchema, type ClientFormValues } from '@/schemas/client';
 import './ClientFormModal.css';
 
@@ -70,26 +74,20 @@ const MULTI_CLIENT_PROTOCOLS = new Set([
   'trusttunnel',
   'qwdtt',
   'csqtt',
+  'masterdns',
+  'aivpn',
+  'openflux',
   'olcrtc',
   'anytls',
+  'wgosocks',
   'tproxy',
   'cover',
   'gateway',
+  'masque',
 ]);
 
 const CLIENT_FORM_MODAL_Z_INDEX = 1000;
 const CLIENT_IP_LOG_MODAL_Z_INDEX = CLIENT_FORM_MODAL_Z_INDEX + 1;
-
-interface ExternalLinkRow {
-  kind: 'link' | 'subscription';
-  value: string;
-  remark: string;
-  enable: boolean;
-  expiryTime: number;
-  namePrefix: string;
-  lastFetchAt: number;
-  lastFetchError: string;
-}
 
 interface ApiMsg<T = unknown> {
   success?: boolean;
@@ -139,13 +137,15 @@ interface ClientFormModalProps {
 type Values = ClientFormValues & {
   expiryDate: number;
   limitHwid: number;
+  wgDeviceLimit: number;
   externalLinks: ExternalLinkRow[];
+  clientHostRuleIds: number[];
   wgPrivateKey: string;
   wgPublicKey: string;
   wgPreSharedKey: string;
   wgAllowedIPs: string;
   // LUCX-HOOK: PersistentKeepalive (peer); AWG3 accepts range "15-25"; "0" = off
-  wgKeepAlive: string;
+  wgKeepAlive: number | string | undefined;
   awgAllowedIPs: string;
   awgForwardedPorts: string;
   secret: string;
@@ -160,6 +160,7 @@ const EMPTY: Values = {
   auth: '',
   flow: '',
   security: 'auto',
+  clientHostRuleIds: [],
   reverseTag: '',
   totalGB: 0,
   expiryDate: 0,
@@ -167,11 +168,14 @@ const EMPTY: Values = {
   delayedDays: 0,
   reset: 0,
   resetDay: 0,
+  resetWeekday: 0,
   resetMax: 0,
   trafficReset: 'never' as const,
   trafficResetDay: 1,
   limitIp: 0,
   limitHwid: 0,
+  neverLogIps: false, // LUCX-HOOK: "Never log IPs" (lucx.342)
+  wgDeviceLimit: 5,
   tgId: 0,
   group: '',
   comment: '',
@@ -265,12 +269,15 @@ export default function ClientFormModal({
   onOpenChange,
 }: ClientFormModalProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const [messageApi, messageContextHolder] = message.useMessage();
   const isEdit = mode === 'edit';
+  const minWireguardDeviceLimit = Math.max(1, (client?.wireguardDevices?.length ?? 0) + 1);
 
   const methods = useForm<Values>({ defaultValues: EMPTY });
   const inboundIds = useWatch({ control: methods.control, name: 'inboundIds' });
   const delayedStart = useWatch({ control: methods.control, name: 'delayedStart' });
+  const delayedDays = useWatch({ control: methods.control, name: 'delayedDays' });
   const expiryDate = useWatch({ control: methods.control, name: 'expiryDate' });
   const enable = useWatch({ control: methods.control, name: 'enable' });
   const flow = useWatch({ control: methods.control, name: 'flow' });
@@ -285,13 +292,12 @@ export default function ClientFormModal({
   const auth = useWatch({ control: methods.control, name: 'auth' });
   const wgPrivateKey = useWatch({ control: methods.control, name: 'wgPrivateKey' });
   const limitIp = useWatch({ control: methods.control, name: 'limitIp' });
-  const {
-    fields: externalLinkFields,
-    append: appendExternalLink,
-    remove: removeExternalLink,
-  } = useFieldArray({ control: methods.control, name: 'externalLinks' });
+  // LUCX-HOOK: "Never log IPs" warning visibility (lucx.342)
+  const neverLogIps = useWatch({ control: methods.control, name: 'neverLogIps' });
+  // END LUCX-HOOK
 
   const [submitting, setSubmitting] = useState(false);
+  const [activeTab, setActiveTab] = useState('basic');
   const [resetting, setResetting] = useState(false);
   const [clientIps, setClientIps] = useState<ClientIpInfo[]>([]);
   const [ipsLoading, setIpsLoading] = useState(false);
@@ -302,12 +308,16 @@ export default function ClientFormModal({
     hwidsLoading,
     hwidsClearing,
     deletingHwidId,
+    blockingHwidId,
     loadHwids,
     clearHwids,
     deleteHwid,
+    setHwidBlocked,
   } = useClientHwids(client?.email);
   const [hwidsModalOpen, setHwidsModalOpen] = useState(false);
+  const [usageHistoryOpen, setUsageHistoryOpen] = useState(false);
   const { datepicker } = useDatepicker();
+  const touch = useCoarsePointer(); // LUCX-HOOK: touch screens (lucx.342)
   const hwidDateLabel = (ts: number) =>
     !ts || ts <= 0 ? '-' : IntlUtil.formatDate(ts, datepicker);
   const fail2ban = useFail2banStatusQuery();
@@ -335,23 +345,19 @@ export default function ClientFormModal({
     return ids;
   }, [inbounds]);
 
-  function addExternalLinkRow(kind: 'link' | 'subscription') {
-    appendExternalLink({
-      kind,
-      value: '',
-      remark: '',
-      enable: true,
-      expiryTime: 0,
-      namePrefix: '',
-      lastFetchAt: 0,
-      lastFetchError: '',
-    });
+  // A sub-dialog left open when the form closed must not come back with the next client.
+  const formSession = open ? (isEdit ? 'edit' : 'add') : null;
+  const [seenFormSession, setSeenFormSession] = useState<typeof formSession>(null);
+  if (formSession !== seenFormSession) {
+    setSeenFormSession(formSession);
+    if (formSession) {
+      setIpsModalOpen(false);
+      setHwidsModalOpen(false);
+    }
   }
 
   useEffect(() => {
     if (!open) return;
-    setIpsModalOpen(false);
-    setHwidsModalOpen(false);
 
     if (isEdit && client) {
       const et = Number(client.expiryTime) || 0;
@@ -375,14 +381,22 @@ export default function ClientFormModal({
             ? 'auto'
             : client.security,
         reverseTag: client.reverse?.tag || '',
+        clientHostRuleIds: [
+          ...new Set(
+            (client.clientHostRuleIds || []).filter((id) => Number.isInteger(id) && id > 0),
+          ),
+        ],
         totalGB: bytesToGB(client.totalGB || 0),
         reset: Number(client.reset) || 0,
         resetDay: Number(client.resetDay) || 0,
+        resetWeekday: Number(client.resetWeekday) || 0,
         resetMax: Number(client.resetMax) || 0,
         trafficReset: (client.trafficReset as ClientFormValues['trafficReset']) || 'never',
         trafficResetDay: Number(client.trafficResetDay) || 1,
         limitIp: client.limitIp || 0,
         limitHwid: client.limitHwid || 0,
+        neverLogIps: !!client.neverLogIps, // LUCX-HOOK (lucx.342)
+        wgDeviceLimit: client.wgDeviceLimit || 5,
         tgId: Number(client.tgId) || 0,
         group: client.group || '',
         comment: client.comment || '',
@@ -393,10 +407,9 @@ export default function ClientFormModal({
         wgPublicKey: client.publicKey || '',
         wgPreSharedKey: client.preSharedKey || '',
         wgAllowedIPs: wgTunnelIPs ?? client.allowedIPs ?? '',
-        wgKeepAlive:
-          client.keepAlive != null && client.keepAlive !== '' ? String(client.keepAlive) : '0',
         awgAllowedIPs: awgTunnelIPs ?? client.allowedIPs ?? '',
         awgForwardedPorts: client.forwardedPorts || '',
+        wgKeepAlive: client.keepAlive,
         secret: client.secret || '',
         adTag: client.adTag || '',
       };
@@ -454,18 +467,6 @@ export default function ClientFormModal({
     return ids;
   }, [inbounds]);
 
-  const tuicIds = useMemo(() => {
-    const ids = new Set<number>();
-    for (const row of inbounds || []) {
-      if (row && row.protocol === 'tuic') ids.add(row.id);
-    }
-    return ids;
-  }, [inbounds]);
-
-  const hasTuic = useMemo(
-    () => (inboundIds || []).some((id) => tuicIds.has(id)),
-    [inboundIds, tuicIds],
-  );
   // LUCX-HOOK: AWG — which inbound ids are AWG (so we can show AWG key fields).
   const awgIds = useMemo(() => {
     const ids = new Set<number>();
@@ -622,17 +623,70 @@ export default function ClientFormModal({
     [inbounds, inboundIds],
   );
 
+  // Host options cover selected inbounds only; bound disabled hosts stay
+  // visible with a suffix so open+save never silently drops them.
+  const { hosts: rawHostRules } = useRawHostsQuery();
+  const clientHostRuleIds = useWatch({ control: methods.control, name: 'clientHostRuleIds' });
+  const hostRuleOptions = useMemo(() => {
+    const selected = new Set(inboundIds || []);
+    const bound = new Set(clientHostRuleIds || []);
+    const formatBase = (h: { id?: number; remark?: string; address?: string }) =>
+      h.remark || h.address
+        ? `${h.remark || h.address}${h.address && h.remark ? ` (${h.address})` : ''} (#${h.id})`
+        : `Host #${h.id}`;
+    const options: { value: number; label: string }[] = [];
+    const seen = new Set<number>();
+    for (const h of rawHostRules || []) {
+      if (h.id === undefined || h.inboundId === undefined || !selected.has(h.inboundId)) continue;
+      const id = h.id as number;
+      const base = formatBase(h);
+      if (!h.isDisabled) {
+        options.push({ value: id, label: base });
+        seen.add(id);
+      } else if (bound.has(id)) {
+        options.push({ value: id, label: t('pages.clients.hostRuleDisabled', { label: base }) });
+        seen.add(id);
+      }
+    }
+    for (const id of bound) {
+      if (seen.has(id)) continue;
+      const h = (rawHostRules || []).find((r) => r.id === id);
+      if (h) {
+        const base = formatBase(h);
+        options.push({
+          value: id,
+          label: h.isDisabled ? t('pages.clients.hostRuleDisabled', { label: base }) : base,
+        });
+      } else {
+        options.push({ value: id, label: `Host #${id}` });
+      }
+    }
+    return options;
+  }, [rawHostRules, inboundIds, clientHostRuleIds, t]);
+
+  // Prune only bindings whose inbound was just deselected, never on
+  // disabled state, so a temporarily disabled host survives untouched.
+  function handleInboundChange(next: number[]) {
+    const prevSelected = new Set(inboundIds || []);
+    const nextSelected = new Set(next || []);
+    const removed = new Set([...prevSelected].filter((id) => !nextSelected.has(id)));
+    methods.setValue('inboundIds', next);
+    if (removed.size === 0) return;
+    const current = methods.getValues('clientHostRuleIds') || [];
+    if (current.length === 0) return;
+    const byId = new Map((rawHostRules || []).map((h) => [h.id as number, h]));
+    const kept = current.filter((id) => {
+      const host = byId.get(id);
+      if (!host || host.inboundId === undefined) return true;
+      return !removed.has(host.inboundId);
+    });
+    if (kept.length !== current.length) methods.setValue('clientHostRuleIds', kept);
+  }
+
   const expiryDayjs = useMemo<Dayjs | null>(
     () => (expiryDate > 0 ? dayjs(expiryDate) : null),
     [expiryDate],
   );
-
-  const linkRows = externalLinkFields
-    .map((field, index) => ({ field, index }))
-    .filter((row) => row.field.kind === 'link');
-  const subscriptionRows = externalLinkFields
-    .map((field, index) => ({ field, index }))
-    .filter((row) => row.field.kind === 'subscription');
 
   async function loadIps() {
     if (!isEdit || !client?.email) return;
@@ -694,7 +748,39 @@ export default function ClientFormModal({
   }
 
   async function onSubmit() {
+    await methods.trigger('externalLinks');
     const values = methods.getValues();
+    if (showWireguard && !(await methods.trigger('wgDeviceLimit'))) return;
+    const externalValidation = await ExternalLinksFormSchema.safeParseAsync(values);
+    if (!externalValidation.success) {
+      for (const issue of externalValidation.error.issues) {
+        methods.setError(issue.path.join('.') as FieldPath<Values>, {
+          type: 'validate',
+          message: issue.message,
+        });
+      }
+      setActiveTab('links');
+      return;
+    }
+    const unchangedLegacyKeepAlive =
+      isEdit &&
+      typeof client?.keepAlive === 'number' &&
+      client.keepAlive > 65535 &&
+      values.wgKeepAlive === client.keepAlive;
+    if (showAmneziawg && !unchangedLegacyKeepAlive) {
+      const keepAliveSchema = showWireguard
+        ? OptionalNumericKeepAliveInputSchema
+        : OptionalAmneziaWGKeepAliveInputSchema;
+      const keepAliveResult = keepAliveSchema.safeParse(values.wgKeepAlive);
+      if (!keepAliveResult.success) {
+        methods.setError('wgKeepAlive', {
+          type: 'validate',
+          message: keepAliveResult.error.issues[0]?.message ?? 'validation.invalid',
+        });
+        return;
+      }
+      methods.clearErrors('wgKeepAlive');
+    }
     const schema = isEdit ? ClientFormSchema : ClientCreateFormSchema;
     const validated = schema.safeParse({
       email: values.email,
@@ -704,17 +790,20 @@ export default function ClientFormModal({
       auth: values.auth,
       flow: values.flow,
       security: values.security,
+      clientHostRuleIds: values.clientHostRuleIds,
       reverseTag: values.reverseTag,
       totalGB: values.totalGB,
       delayedStart: values.delayedStart,
       delayedDays: values.delayedDays,
       reset: values.reset,
       resetDay: values.resetDay,
+      resetWeekday: values.resetWeekday,
       resetMax: values.resetMax,
       trafficReset: values.trafficReset,
       trafficResetDay: values.trafficResetDay,
       limitIp: values.limitIp,
       limitHwid: values.limitHwid,
+      neverLogIps: !!values.neverLogIps, // LUCX-HOOK (lucx.342)
       tgId: values.tgId,
       group: values.group,
       comment: values.comment,
@@ -739,29 +828,38 @@ export default function ClientFormModal({
       auth: values.auth,
       flow: values.flow || '',
       security: showSecurity ? values.security || 'auto' : 'auto',
+      // An empty list clears the override.
+      clientHostRuleIds: Array.isArray(values.clientHostRuleIds)
+        ? values.clientHostRuleIds.filter((id) => typeof id === 'number' && id > 0)
+        : [],
       totalGB: totalBytes,
       expiryTime,
       reset: Number(values.reset) || 0,
       resetDay: Number(values.resetDay) || 0,
+      resetWeekday: Number(values.resetWeekday) || 0,
       resetMax: Number(values.resetMax) || 0,
       trafficReset: values.trafficReset || 'never',
       trafficResetDay: Number(values.trafficResetDay) || 1,
       limitIp: Number(values.limitIp) || 0,
       limitHwid: Number(values.limitHwid) || 0,
+      neverLogIps: !!values.neverLogIps, // LUCX-HOOK (lucx.342)
       tgId: Number(values.tgId) || 0,
       group: values.group,
       comment: values.comment,
       enable: !!values.enable,
     };
+    if (showWireguard) clientPayload.wgDeviceLimit = values.wgDeviceLimit;
+    // Sent even when empty, so clearing the tag never rests on how the server
+    // reads an omitted key.
     const reverseTagValue = showReverseTag ? (values.reverseTag || '').trim() : '';
-    if (reverseTagValue) {
-      clientPayload.reverse = { tag: reverseTagValue };
-    }
+    clientPayload.reverse = reverseTagValue ? { tag: reverseTagValue } : null;
 
     if (showWireguard || showAmneziawg || showAwg) {
       // LUCX-HOOK: AWG reuses the WireGuard client payload
       clientPayload.privateKey = values.wgPrivateKey;
-      clientPayload.keepAlive = values.wgKeepAlive;
+      if (!unchangedLegacyKeepAlive && values.wgKeepAlive !== undefined) {
+        clientPayload.keepAlive = values.wgKeepAlive;
+      }
       clientPayload.publicKey = values.wgPublicKey;
       if (values.wgPreSharedKey) {
         clientPayload.preSharedKey = values.wgPreSharedKey;
@@ -791,8 +889,12 @@ export default function ClientFormModal({
       if (showAmneziawg || showAwg) {
         clientPayload.forwardedPorts = values.awgForwardedPorts.trim();
       }
-      // PersistentKeepalive: peer-level; AWG3 range ok; always send so 0 can clear prior value
-      clientPayload.keepAlive = values.wgKeepAlive?.trim() || '0';
+      // PersistentKeepalive: peer-level; AWG3 range ok; unchanged legacy and
+      // cleared values ride the omitted key so the stored value survives
+      // (upstream 3.11 omission-preserves semantics).
+      if (showAmneziawg && !unchangedLegacyKeepAlive && values.wgKeepAlive !== undefined) {
+        clientPayload.keepAlive = values.wgKeepAlive;
+      }
     } // END LUCX-HOOK
 
     if (showMtproto) {
@@ -855,11 +957,17 @@ export default function ClientFormModal({
         zIndex={CLIENT_FORM_MODAL_Z_INDEX}
         style={{ top: 20 }}
         styles={{
-          body: { maxHeight: 'calc(100vh - 160px)', overflowY: 'auto', overflowX: 'hidden' },
+          // LUCX-HOOK: dvh — the visible height, so Safari's toolbars can't hide the footer (lucx.342)
+          body: {
+            maxHeight: 'min(calc(100vh - 160px), calc(100dvh - 160px))',
+            overflowY: 'auto',
+            overflowX: 'hidden',
+          },
         }}
         onCancel={close}
+        afterClose={() => setActiveTab('basic')}
         footer={
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div className="client-form-footer">
             {isEdit && resetTraffic && (
               <Popconfirm
                 title={t('pages.inbounds.resetTraffic')}
@@ -870,16 +978,28 @@ export default function ClientFormModal({
                 onConfirm={onResetTraffic}
               >
                 <Button
+                  className="client-form-footer-extra"
                   color="danger"
                   variant="filled"
-                  icon={<RetweetOutlined />}
+                  icon={<RetweetOutlined aria-hidden />}
                   loading={resetting}
+                  aria-label={t('pages.inbounds.resetTraffic')}
                 >
                   {t('pages.inbounds.resetTraffic')}
                 </Button>
               </Popconfirm>
             )}
-            <div style={{ marginInlineStart: 'auto', display: 'flex', gap: 8 }}>
+            {isEdit && client?.email && (
+              <Button
+                className="client-form-footer-extra"
+                icon={<HistoryOutlined aria-hidden />}
+                aria-label={t('pages.clients.usageHistory')}
+                onClick={() => setUsageHistoryOpen(true)}
+              >
+                {t('pages.clients.usageHistory')}
+              </Button>
+            )}
+            <div className="client-form-footer-actions">
               <Button onClick={close}>{t('cancel')}</Button>
               <Button type="primary" loading={submitting} onClick={onSubmit}>
                 {isEdit ? t('save') : t('create')}
@@ -891,7 +1011,8 @@ export default function ClientFormModal({
         <FormProvider {...methods}>
           <Form layout="vertical">
             <Tabs
-              defaultActiveKey="basic"
+              activeKey={activeTab}
+              onChange={setActiveTab}
               items={[
                 {
                   key: 'basic',
@@ -900,9 +1021,14 @@ export default function ClientFormModal({
                     <>
                       <Row gutter={16}>
                         <Col xs={24} md={12}>
-                          <Form.Item label={t('pages.clients.email')} required>
+                          <Form.Item
+                            label={t('pages.clients.email')}
+                            required
+                            htmlFor={`${uid}-email`}
+                          >
                             <Space.Compact style={{ display: 'flex' }}>
                               <Input
+                                id={`${uid}-email`}
                                 value={email}
                                 placeholder={t('pages.clients.email')}
                                 style={{ flex: 1 }}
@@ -911,7 +1037,7 @@ export default function ClientFormModal({
                               {!isEdit && (
                                 <Button
                                   aria-label={t('regenerate')}
-                                  icon={<ReloadOutlined />}
+                                  icon={<ReloadOutlined aria-hidden />}
                                   onClick={() =>
                                     methods.setValue('email', RandomUtil.randomLowerAndNum(12))
                                   }
@@ -924,11 +1050,7 @@ export default function ClientFormModal({
                           <FormField
                             name="totalGB"
                             label={t('pages.clients.totalGB')}
-                            tooltip={
-                              hasTuic
-                                ? t('pages.clients.tuicTotalGBDesc')
-                                : t('pages.clients.totalGBDesc')
-                            }
+                            tooltip={t('pages.clients.totalGBDesc')}
                             transform={{ output: (v) => Number(v) || 0 }}
                           >
                             <InputNumber min={0} step={1} style={{ width: '100%' }} />
@@ -936,6 +1058,7 @@ export default function ClientFormModal({
                         </Col>
                         <Col xs={24} md={12}>
                           <Form.Item
+                            htmlFor={`${uid}-limit-ip`}
                             label={t('pages.clients.limitIp')}
                             tooltip={t('pages.clients.limitIpDesc')}
                           >
@@ -943,6 +1066,8 @@ export default function ClientFormModal({
                               <span style={{ display: 'flex', width: '100%' }}>
                                 <Space.Compact style={{ display: 'flex', flex: 1 }}>
                                   <InputNumber
+                                    id={`${uid}-limit-ip`}
+                                    aria-describedby={`${uid}-limit-ip-hint`}
                                     value={limitIp}
                                     min={0}
                                     disabled={limitIpDisabled}
@@ -956,7 +1081,7 @@ export default function ClientFormModal({
                                     <Tooltip title={t('pages.clients.ipLog')}>
                                       <Button
                                         aria-label={t('pages.clients.ipLog')}
-                                        icon={<EyeOutlined />}
+                                        icon={<EyeOutlined aria-hidden />}
                                         loading={ipsLoading}
                                         onClick={openIpsModal}
                                       >
@@ -967,15 +1092,21 @@ export default function ClientFormModal({
                                 </Space.Compact>
                               </span>
                             </Tooltip>
+                            <span id={`${uid}-limit-ip-hint`} hidden>
+                              {t('pages.clients.limitIpDesc')}
+                            </span>
                           </Form.Item>
                         </Col>
                         <Col xs={24} md={12}>
                           <Form.Item
+                            htmlFor={`${uid}-limit-hwid`}
                             label={t('pages.clients.limitHwid')}
                             tooltip={t('pages.clients.limitHwidDesc')}
                           >
                             <Space.Compact style={{ display: 'flex' }}>
                               <InputNumber
+                                id={`${uid}-limit-hwid`}
+                                aria-describedby={`${uid}-limit-hwid-hint`}
                                 value={limitHwid}
                                 min={0}
                                 style={{ flex: 1 }}
@@ -985,7 +1116,7 @@ export default function ClientFormModal({
                                 <Tooltip title={t('pages.clients.hwidLog')}>
                                   <Button
                                     aria-label={t('pages.clients.hwidLog')}
-                                    icon={<EyeOutlined />}
+                                    icon={<EyeOutlined aria-hidden />}
                                     loading={hwidsLoading}
                                     onClick={openHwidsModal}
                                   >
@@ -994,8 +1125,51 @@ export default function ClientFormModal({
                                 </Tooltip>
                               )}
                             </Space.Compact>
+                            <span id={`${uid}-limit-hwid-hint`} hidden>
+                              {t('pages.clients.limitHwidDesc')}
+                            </span>
                           </Form.Item>
                         </Col>
+                        {/* LUCX-HOOK: "Never log IPs" (lucx.342) */}
+                        <Col xs={24} md={12}>
+                          <Form.Item
+                            htmlFor={`${uid}-never-log-ips`}
+                            label={t('pages.clients.neverLogIps')}
+                            tooltip={t('pages.clients.neverLogIpsDesc')}
+                            extra={neverLogIps ? t('pages.clients.neverLogIpsWarn') : undefined}
+                          >
+                            <Switch
+                              id={`${uid}-never-log-ips`}
+                              checked={!!neverLogIps}
+                              onChange={(v) => methods.setValue('neverLogIps', v)}
+                            />
+                          </Form.Item>
+                        </Col>
+                        {/* END LUCX-HOOK */}
+                        {showWireguard && (
+                          <Col xs={24} md={12}>
+                            <FormField
+                              name="wgDeviceLimit"
+                              label={`WireGuard · ${t('pages.clients.wgDevices.limit')}`}
+                              tooltip={t('pages.clients.wgDevices.title')}
+                              transform={{ output: (value) => Number(value) }}
+                              rules={{
+                                validate: (value) =>
+                                  (Number.isInteger(value) &&
+                                    value >= minWireguardDeviceLimit &&
+                                    value <= 32) ||
+                                  `${t('pages.clients.wgDevices.limit')} (${minWireguardDeviceLimit}–32)`,
+                              }}
+                            >
+                              <InputNumber
+                                min={minWireguardDeviceLimit}
+                                max={32}
+                                precision={0}
+                                style={{ width: '100%' }}
+                              />
+                            </FormField>
+                          </Col>
+                        )}
                       </Row>
 
                       <Row gutter={16}>
@@ -1009,8 +1183,12 @@ export default function ClientFormModal({
                               <InputNumber min={0} style={{ width: '100%' }} />
                             </FormField>
                           ) : (
-                            <Form.Item label={t('pages.clients.expiryTime')}>
+                            <Form.Item
+                              label={t('pages.clients.expiryTime')}
+                              htmlFor={`${uid}-expiry`}
+                            >
                               <DateTimePicker
+                                id={`${uid}-expiry`}
                                 value={expiryDayjs}
                                 onChange={(d) =>
                                   methods.setValue('expiryDate', d ? d.valueOf() : 0)
@@ -1020,8 +1198,12 @@ export default function ClientFormModal({
                           )}
                         </Col>
                         <Col xs={12} md={6}>
-                          <Form.Item label={t('pages.clients.delayedStart')}>
+                          <Form.Item
+                            label={t('pages.clients.delayedStart')}
+                            htmlFor={`${uid}-delayed-start`}
+                          >
                             <Switch
+                              id={`${uid}-delayed-start`}
                               checked={delayedStart}
                               onChange={(v) => {
                                 methods.setValue('delayedStart', v);
@@ -1031,37 +1213,10 @@ export default function ClientFormModal({
                             />
                           </Form.Item>
                         </Col>
-                        <Col xs={12} md={6}>
-                          <FormField
-                            name="reset"
-                            label={t('pages.clients.renewDays')}
-                            tooltip={t('pages.clients.renewDesc')}
-                            transform={{ output: (v) => Number(v) || 0 }}
-                          >
-                            <InputNumber min={0} style={{ width: '100%' }} />
-                          </FormField>
-                        </Col>
-                        <Col xs={12} md={6}>
-                          <FormField
-                            name="resetDay"
-                            label={t('pages.clients.renewOnDay')}
-                            tooltip={t('pages.clients.renewOnDayDesc')}
-                            transform={{ output: (v) => Number(v) || 0 }}
-                          >
-                            <InputNumber min={0} max={31} style={{ width: '100%' }} />
-                          </FormField>
-                        </Col>
-                        <Col xs={12} md={6}>
-                          <FormField
-                            name="resetMax"
-                            label={t('pages.clients.renewMax')}
-                            tooltip={t('pages.clients.renewMaxDesc')}
-                            transform={{ output: (v) => Number(v) || 0 }}
-                          >
-                            <InputNumber min={0} style={{ width: '100%' }} />
-                          </FormField>
-                        </Col>
-                        <Col xs={12} md={6}>
+                      </Row>
+
+                      <Row gutter={16}>
+                        <Col xs={24} md={12}>
                           <FormField
                             name="trafficReset"
                             label={t('pages.inbounds.periodicTrafficResetTitle')}
@@ -1075,7 +1230,7 @@ export default function ClientFormModal({
                           </FormField>
                         </Col>
                         {trafficReset === 'monthly' && (
-                          <Col xs={12} md={6}>
+                          <Col xs={24} md={12}>
                             <FormField
                               name="trafficResetDay"
                               label={t('pages.inbounds.periodicTrafficResetDay')}
@@ -1086,6 +1241,14 @@ export default function ClientFormModal({
                           </Col>
                         )}
                       </Row>
+
+                      <ClientRenewalFields
+                        active={open}
+                        delayedStart={delayedStart}
+                        expiryTime={delayedStart ? -86400000 * (delayedDays || 0) : expiryDate || 0}
+                        resetCount={client?.traffic?.resetCount || 0}
+                        setExpiry={(expiry) => methods.setValue('expiryDate', expiry)}
+                      />
 
                       <Row gutter={16}>
                         <Col xs={24} md={12}>
@@ -1109,55 +1272,96 @@ export default function ClientFormModal({
                         </Col>
                       </Row>
 
-                      {(tgBotEnable || showReverseTag) && (
+                      <Row gutter={16}>
+                        <Col xs={24} md={12}>
+                          <Form.Item
+                            label={t('pages.clients.hostRuleOverride')}
+                            htmlFor={`${uid}-host-rule-override`}
+                          >
+                            <Select
+                              id={`${uid}-host-rule-override`}
+                              mode="multiple"
+                              tagRender={selectTagRender}
+                              value={clientHostRuleIds || []}
+                              onChange={(v) => methods.setValue('clientHostRuleIds', v)}
+                              options={hostRuleOptions}
+                              placeholder={t('pages.clients.hostRuleOverridePlaceholder')}
+                              placement="topLeft"
+                              listHeight={220}
+                              allowClear
+                              // LUCX-HOOK: touch screens — the keyboard would resize the page and hide the list (lucx.342)
+                              showSearch={
+                                touch
+                                  ? false
+                                  : {
+                                      filterOption: (input, option) =>
+                                        ((option?.label as string) || '')
+                                          .toLowerCase()
+                                          .includes(input.toLowerCase()),
+                                    }
+                              }
+                            />
+                          </Form.Item>
+                        </Col>
+                        {showReverseTag && (
+                          <Col xs={24} md={12}>
+                            <FormField name="reverseTag" label={t('pages.clients.reverseTag')}>
+                              <Input placeholder={t('pages.clients.reverseTagPlaceholder')} />
+                            </FormField>
+                          </Col>
+                        )}
+                      </Row>
+
+                      {tgBotEnable && (
                         <Row gutter={16}>
-                          {tgBotEnable && (
-                            <Col xs={24} md={12}>
-                              <FormField
-                                name="tgId"
-                                label={t('pages.clients.telegramId')}
-                                transform={{ output: (v) => Number(v) || 0 }}
-                              >
-                                <InputNumber
-                                  min={0}
-                                  controls={false}
-                                  placeholder={t('pages.clients.telegramIdPlaceholder')}
-                                  style={{ width: '100%' }}
-                                />
-                              </FormField>
-                            </Col>
-                          )}
-                          {showReverseTag && (
-                            <Col xs={24} md={12}>
-                              <FormField name="reverseTag" label={t('pages.clients.reverseTag')}>
-                                <Input placeholder={t('pages.clients.reverseTagPlaceholder')} />
-                              </FormField>
-                            </Col>
-                          )}
+                          <Col xs={24} md={12}>
+                            <FormField
+                              name="tgId"
+                              label={t('pages.clients.telegramId')}
+                              transform={{ output: (v) => Number(v) || 0 }}
+                            >
+                              <InputNumber
+                                min={0}
+                                controls={false}
+                                placeholder={t('pages.clients.telegramIdPlaceholder')}
+                                style={{ width: '100%' }}
+                              />
+                            </FormField>
+                          </Col>
                         </Row>
                       )}
 
-                      <Form.Item label={t('pages.clients.attachedInbounds')} required={!isEdit}>
+                      <Form.Item
+                        label={t('pages.clients.attachedInbounds')}
+                        required={!isEdit}
+                        htmlFor={`${uid}-inbounds`}
+                      >
                         <SelectAllClearButtons
                           options={inboundOptions}
                           value={inboundIds}
-                          onChange={(v) => methods.setValue('inboundIds', v)}
+                          onChange={handleInboundChange}
                         />
                         <Select
+                          id={`${uid}-inbounds`}
                           mode="multiple"
+                          tagRender={selectTagRender}
                           value={inboundIds}
-                          onChange={(v) => methods.setValue('inboundIds', v)}
+                          onChange={handleInboundChange}
                           options={inboundOptions}
                           placeholder={t('pages.clients.selectInbound')}
-                          maxTagCount="responsive"
                           placement="topLeft"
                           listHeight={220}
-                          showSearch={{
-                            filterOption: (input, option) =>
-                              ((option?.label as string) || '')
-                                .toLowerCase()
-                                .includes(input.toLowerCase()),
-                          }}
+                          // LUCX-HOOK: touch screens — the keyboard would resize the page and hide the list (lucx.342)
+                          showSearch={
+                            touch
+                              ? false
+                              : {
+                                  filterOption: (input, option) =>
+                                    ((option?.label as string) || '')
+                                      .toLowerCase()
+                                      .includes(input.toLowerCase()),
+                                }
+                          }
                         />
                       </Form.Item>
 
@@ -1177,74 +1381,96 @@ export default function ClientFormModal({
                   label: t('pages.clients.tabCredentials'),
                   children: (
                     <>
-                      <Form.Item label={t('pages.clients.uuid')}>
+                      <Form.Item label={t('pages.clients.uuid')} htmlFor={`${uid}-uuid`}>
                         <Space.Compact style={{ display: 'flex' }}>
                           <Input
+                            id={`${uid}-uuid`}
                             value={uuid}
                             style={{ flex: 1 }}
                             onChange={(e) => methods.setValue('uuid', e.target.value)}
                           />
                           <Button
                             aria-label={t('regenerate')}
-                            icon={<ReloadOutlined />}
+                            icon={<ReloadOutlined aria-hidden />}
                             onClick={() => methods.setValue('uuid', RandomUtil.randomUUID())}
                           />
                         </Space.Compact>
                       </Form.Item>
 
                       <Form.Item
+                        htmlFor={`${uid}-password`}
                         label={t('pages.clients.password')}
                         tooltip={t('pages.clients.passwordDesc')}
                       >
                         <Space.Compact style={{ display: 'flex' }}>
                           <Input
+                            id={`${uid}-password`}
+                            aria-describedby={`${uid}-password-hint`}
                             value={password}
                             style={{ flex: 1 }}
                             onChange={(e) => methods.setValue('password', e.target.value)}
                           />
                           <Button
                             aria-label={t('regenerate')}
-                            icon={<ReloadOutlined />}
+                            icon={<ReloadOutlined aria-hidden />}
                             onClick={regeneratePassword}
                           />
                         </Space.Compact>
+                        <span id={`${uid}-password-hint`} hidden>
+                          {t('pages.clients.passwordDesc')}
+                        </span>
                       </Form.Item>
 
-                      <Form.Item label={t('pages.clients.subId')}>
+                      <Form.Item
+                        htmlFor={`${uid}-sub-id`}
+                        label={t('pages.clients.subId')}
+                        tooltip={t('pages.clients.subIdDesc')}
+                      >
                         <Space.Compact style={{ display: 'flex' }}>
                           <Input
+                            id={`${uid}-sub-id`}
+                            aria-describedby={`${uid}-sub-id-hint`}
                             value={subId}
                             style={{ flex: 1 }}
                             onChange={(e) => methods.setValue('subId', e.target.value)}
                           />
                           <Button
                             aria-label={t('regenerate')}
-                            icon={<ReloadOutlined />}
+                            icon={<ReloadOutlined aria-hidden />}
                             onClick={() =>
                               methods.setValue('subId', RandomUtil.randomLowerAndNum(16))
                             }
                           />
                         </Space.Compact>
+                        <span id={`${uid}-sub-id-hint`} hidden>
+                          {t('pages.clients.subIdDesc')}
+                        </span>
                       </Form.Item>
 
                       <Form.Item
+                        htmlFor={`${uid}-auth`}
                         label={t('pages.clients.hysteriaAuth')}
                         tooltip={t('pages.clients.hysteriaAuthDesc')}
                       >
                         <Space.Compact style={{ display: 'flex' }}>
                           <Input
+                            id={`${uid}-auth`}
+                            aria-describedby={`${uid}-auth-hint`}
                             value={auth}
                             style={{ flex: 1 }}
                             onChange={(e) => methods.setValue('auth', e.target.value)}
                           />
                           <Button
                             aria-label={t('regenerate')}
-                            icon={<ReloadOutlined />}
+                            icon={<ReloadOutlined aria-hidden />}
                             onClick={() =>
                               methods.setValue('auth', RandomUtil.randomLowerAndNum(16))
                             }
                           />
                         </Space.Compact>
+                        <span id={`${uid}-auth-hint`} hidden>
+                          {t('pages.clients.hysteriaAuthDesc')}
+                        </span>
                       </Form.Item>
 
                       <Form.Item label={t('pages.clients.flow')}>
@@ -1267,6 +1493,7 @@ export default function ClientFormModal({
                       {(showWireguard || showAmneziawg || showAwg) && (
                         <>
                           <Form.Item
+                            htmlFor={`${uid}-wg-private-key`}
                             label={t(
                               showAmneziawg
                                 ? 'pages.clients.amneziaWgPrivateKey'
@@ -1275,6 +1502,7 @@ export default function ClientFormModal({
                           >
                             <Space.Compact style={{ display: 'flex' }}>
                               <Input
+                                id={`${uid}-wg-private-key`}
                                 value={wgPrivateKey}
                                 style={{ flex: 1 }}
                                 onChange={(e) => {
@@ -1288,7 +1516,7 @@ export default function ClientFormModal({
                               />
                               <Button
                                 aria-label={t('regenerate')}
-                                icon={<ReloadOutlined />}
+                                icon={<ReloadOutlined aria-hidden />}
                                 onClick={showAwg ? regenerateAwgKeys : regenerateWireguardKeys}
                               />
                             </Space.Compact>
@@ -1304,6 +1532,7 @@ export default function ClientFormModal({
                             <Input disabled />
                           </FormField>
                           <Form.Item
+                            htmlFor={`${uid}-wg-psk`}
                             label={t(
                               showAmneziawg
                                 ? 'pages.clients.amneziaWgPreSharedKey'
@@ -1312,11 +1541,11 @@ export default function ClientFormModal({
                           >
                             <Space.Compact style={{ display: 'flex' }}>
                               <FormField name="wgPreSharedKey" noStyle>
-                                <Input style={{ flex: 1 }} />
+                                <Input id={`${uid}-wg-psk`} style={{ flex: 1 }} />
                               </FormField>
                               <Button
                                 aria-label={t('regenerate')}
-                                icon={<ReloadOutlined />}
+                                icon={<ReloadOutlined aria-hidden />}
                                 onClick={regenerateWireguardPresharedKey}
                               />
                             </Space.Compact>
@@ -1362,10 +1591,34 @@ export default function ClientFormModal({
                           <FormField
                             name="wgKeepAlive"
                             label={t('pages.clients.tunnelKeepAlive')}
-                            extra={t('pages.clients.tunnelKeepAliveHint')}
-                            transform={{ output: (v) => Number(v) || 0 }}
+                            extra={t(
+                              showAmneziawg && !showWireguard
+                                ? 'pages.clients.amneziaWgKeepAliveHint'
+                                : 'pages.clients.tunnelKeepAliveHint',
+                            )}
+                            transform={{
+                              output:
+                                showAmneziawg && !showWireguard
+                                  ? keepAliveInputValue
+                                  : (value) => Number(value) || 0,
+                            }}
+                            rules={
+                              showAmneziawg
+                                ? {
+                                    validate: rhfZodValidate(
+                                      showWireguard
+                                        ? OptionalNumericKeepAliveInputSchema
+                                        : OptionalAmneziaWGKeepAliveInputSchema,
+                                    ),
+                                  }
+                                : undefined
+                            }
                           >
-                            <InputNumber min={0} max={65535} style={{ width: '100%' }} />
+                            {showAmneziawg && !showWireguard ? (
+                              <Input placeholder="25" />
+                            ) : (
+                              <InputNumber min={0} max={65535} style={{ width: '100%' }} />
+                            )}
                           </FormField>
                           {(showAmneziawg || showAwg) && (
                             <FormField
@@ -1392,18 +1645,20 @@ export default function ClientFormModal({
                       {showMtproto && (
                         <>
                           <Form.Item
+                            htmlFor={`${uid}-mtproto-secret`}
                             label={t('pages.clients.mtprotoSecret')}
                             extra={t('pages.clients.mtprotoSecretHint')}
                           >
                             <Space.Compact style={{ display: 'flex' }}>
                               <Input
+                                id={`${uid}-mtproto-secret`}
                                 value={secret}
                                 style={{ flex: 1 }}
                                 onChange={(e) => methods.setValue('secret', e.target.value)}
                               />
                               <Button
                                 aria-label={t('regenerate')}
-                                icon={<ReloadOutlined />}
+                                icon={<ReloadOutlined aria-hidden />}
                                 onClick={regenerateMtprotoSecret}
                               />
                             </Space.Compact>
@@ -1429,163 +1684,7 @@ export default function ClientFormModal({
                         {t('pages.clients.linksHint')}
                       </Typography.Paragraph>
 
-                      <Button
-                        type="primary"
-                        icon={<PlusOutlined />}
-                        onClick={() => addExternalLinkRow('link')}
-                      >
-                        {t('pages.clients.addExternalLink')}
-                      </Button>
-                      <div style={{ marginTop: 12, marginBottom: 24 }}>
-                        {linkRows.length === 0 ? (
-                          <Typography.Text type="secondary">
-                            {t('pages.clients.noExternalLinks')}
-                          </Typography.Text>
-                        ) : (
-                          linkRows.map(({ field, index }) => (
-                            <div key={field.id} className="external-link-card">
-                              <div className="external-link-row">
-                                <div className="external-link-enable">
-                                  <FormField
-                                    name={`externalLinks.${index}.enable`}
-                                    valueProp="checked"
-                                    noStyle
-                                  >
-                                    <Switch size="small" />
-                                  </FormField>
-                                  <span>{t('enable')}</span>
-                                </div>
-                                <FormField name={`externalLinks.${index}.value`} noStyle>
-                                  <Input
-                                    aria-label="vless:// · vmess:// · trojan:// · ss:// · hysteria2:// · wireguard://"
-                                    placeholder="vless:// · vmess:// · trojan:// · ss:// · hysteria2:// · wireguard://"
-                                  />
-                                </FormField>
-                                <Tooltip title={t('delete')}>
-                                  <Button
-                                    aria-label={t('delete')}
-                                    danger
-                                    icon={<DeleteOutlined />}
-                                    onClick={() => removeExternalLink(index)}
-                                  />
-                                </Tooltip>
-                              </div>
-                              <div className="external-link-details two-cols">
-                                <FormField name={`externalLinks.${index}.remark`} noStyle>
-                                  <Input aria-label={t('remark')} placeholder={t('remark')} />
-                                </FormField>
-                                <Controller
-                                  control={methods.control}
-                                  name={`externalLinks.${index}.expiryTime`}
-                                  render={({ field: expiryField }) => {
-                                    const displayedExpiry = resolveExternalLinkExpiry(
-                                      expiryField.value,
-                                      expiryDate,
-                                    );
-                                    const hasSpecificExpiry = Number(expiryField.value) > 0;
-                                    return (
-                                      <DateTimePicker
-                                        value={displayedExpiry > 0 ? dayjs(displayedExpiry) : null}
-                                        onChange={(v) => expiryField.onChange(v ? v.valueOf() : 0)}
-                                        placeholder={t('pages.inbounds.leaveBlankToNeverExpire')}
-                                        allowClear={hasSpecificExpiry}
-                                        maxDate={expiryDate > 0 ? dayjs(expiryDate) : undefined}
-                                      />
-                                    );
-                                  }}
-                                />
-                              </div>
-                            </div>
-                          ))
-                        )}
-                      </div>
-
-                      <Button
-                        type="primary"
-                        icon={<PlusOutlined />}
-                        onClick={() => addExternalLinkRow('subscription')}
-                      >
-                        {t('pages.clients.addExternalSubscription')}
-                      </Button>
-                      <div style={{ marginTop: 12 }}>
-                        {subscriptionRows.length === 0 ? (
-                          <Typography.Text type="secondary">
-                            {t('pages.clients.noExternalSubscriptions')}
-                          </Typography.Text>
-                        ) : (
-                          subscriptionRows.map(({ field, index }) => (
-                            <div key={field.id} className="external-link-card">
-                              <div className="external-link-row">
-                                <div className="external-link-enable">
-                                  <FormField
-                                    name={`externalLinks.${index}.enable`}
-                                    valueProp="checked"
-                                    noStyle
-                                  >
-                                    <Switch size="small" />
-                                  </FormField>
-                                  <span>{t('enable')}</span>
-                                </div>
-                                <FormField name={`externalLinks.${index}.value`} noStyle>
-                                  <Input
-                                    aria-label="https://provider.example/sub/…"
-                                    placeholder="https://provider.example/sub/…"
-                                  />
-                                </FormField>
-                                <Tooltip title={t('delete')}>
-                                  <Button
-                                    aria-label={t('delete')}
-                                    danger
-                                    icon={<DeleteOutlined />}
-                                    onClick={() => removeExternalLink(index)}
-                                  />
-                                </Tooltip>
-                              </div>
-                              <div className="external-link-details three-cols">
-                                <FormField name={`externalLinks.${index}.remark`} noStyle>
-                                  <Input aria-label={t('remark')} placeholder={t('remark')} />
-                                </FormField>
-                                <FormField name={`externalLinks.${index}.namePrefix`} noStyle>
-                                  <Input
-                                    aria-label={t('pages.clients.namePrefix')}
-                                    placeholder={t('pages.clients.namePrefix')}
-                                  />
-                                </FormField>
-                                <Controller
-                                  control={methods.control}
-                                  name={`externalLinks.${index}.expiryTime`}
-                                  render={({ field: expiryField }) => {
-                                    const displayedExpiry = resolveExternalLinkExpiry(
-                                      expiryField.value,
-                                      expiryDate,
-                                    );
-                                    const hasSpecificExpiry = Number(expiryField.value) > 0;
-                                    return (
-                                      <DateTimePicker
-                                        value={displayedExpiry > 0 ? dayjs(displayedExpiry) : null}
-                                        onChange={(v) => expiryField.onChange(v ? v.valueOf() : 0)}
-                                        placeholder={t('pages.inbounds.leaveBlankToNeverExpire')}
-                                        allowClear={hasSpecificExpiry}
-                                        maxDate={expiryDate > 0 ? dayjs(expiryDate) : undefined}
-                                      />
-                                    );
-                                  }}
-                                />
-                              </div>
-                              <Typography.Text
-                                type={field.lastFetchError ? 'danger' : 'secondary'}
-                                className="external-link-fetch-status"
-                              >
-                                {field.lastFetchError
-                                  ? `${t('pages.clients.lastFetchError')}: ${field.lastFetchError}`
-                                  : field.lastFetchAt > 0
-                                    ? `${t('pages.clients.lastFetchAt')}: ${dayjs(field.lastFetchAt).format('YYYY-MM-DD HH:mm:ss')}`
-                                    : t('pages.clients.neverFetched')}
-                              </Typography.Text>
-                            </div>
-                          ))
-                        )}
-                      </div>
+                      <ClientExternalLinksFields clientExpiry={expiryDate} />
                     </>
                   ),
                 },
@@ -1602,7 +1701,12 @@ export default function ClientFormModal({
         zIndex={CLIENT_IP_LOG_MODAL_Z_INDEX}
         onCancel={() => setIpsModalOpen(false)}
         footer={[
-          <Button key="refresh" icon={<ReloadOutlined />} loading={ipsLoading} onClick={loadIps}>
+          <Button
+            key="refresh"
+            icon={<ReloadOutlined aria-hidden />}
+            loading={ipsLoading}
+            onClick={loadIps}
+          >
             {t('refresh')}
           </Button>,
           <Button
@@ -1657,11 +1761,20 @@ export default function ClientFormModal({
         loading={hwidsLoading}
         clearing={hwidsClearing}
         deletingId={deletingHwidId}
+        blockingId={blockingHwidId}
         formatDate={hwidDateLabel}
         onRefresh={loadHwids}
         onClearAll={clearHwids}
         onDelete={deleteHwid}
+        onSetBlocked={setHwidBlocked}
         onClose={() => setHwidsModalOpen(false)}
+      />
+
+      <ClientUsageHistoryModal
+        open={usageHistoryOpen}
+        email={client?.email}
+        zIndex={CLIENT_IP_LOG_MODAL_Z_INDEX}
+        onClose={() => setUsageHistoryOpen(false)}
       />
     </>
   );

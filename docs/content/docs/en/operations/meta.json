@@ -3,11 +3,16 @@
   "icon": "ServerCog",
   "pages": [
     "reverse-proxy",
+    "vless-cdn",
+    "scanner-guard",
+    "clean-ip",
+    "system-monitoring",
     "multi-node",
     "outbounds-routing",
     "backup-restore",
     "telegram-bot",
     "discord-bot",
+    "wechat-notifications",
     "security"
   ]
 }

@@ -7,10 +7,13 @@
     "inbounds",
     "reality",
     "amneziawg",
+    "kernel-wireguard",
     "tuic",
+    "masque",
     "transports",
     "clients",
     "subscription",
+    "routing-profiles",
     "share-links"
   ]
 }

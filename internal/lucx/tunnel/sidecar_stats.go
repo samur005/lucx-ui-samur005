@@ -7,6 +7,7 @@
 package tunnel
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -158,6 +159,9 @@ func firstFieldInt(line string) int64 {
 	return 0
 }
 
+// shortcut: /proc/<pid>/io rchar/wchar counts every read+write syscall, so a
+// non-routed relay meters roughly its 2x network bytes plus process I/O (logs);
+// routed inbounds do not use these deltas for accounting (routedTags guard).
 func (m *Manager) collectProcIO(key, tag string) SidecarTraffic {
 	d := SidecarTraffic{Tag: tag}
 	if !m.IsRunningKey(key) {
@@ -200,4 +204,75 @@ func (m *Manager) CollectQwdttTraffic(tag string) SidecarTraffic {
 		d.Sessions = 1
 	}
 	return d
+}
+
+// QwdttClientTraffic is one client's qWDTT usage since the previous poll.
+type QwdttClientTraffic struct {
+	Email    string
+	Up, Down int64
+	Online   bool
+}
+
+// CollectQwdttClientTraffic folds the per-password counters the qWDTT server
+// keeps in configDir/passwords.json into per-client deltas. byPassword maps a
+// client's personal password to its email. Clients whose password is not (yet)
+// registered on the sidecar are skipped. A client is online while its counters
+// moved within SidecarOnlineGrace (the server flushes counters about every
+// minute, so the signal lags by up to that much).
+func (m *Manager) CollectQwdttClientTraffic(tag, configDir string, byPassword map[string]string) []QwdttClientTraffic {
+	if len(byPassword) == 0 || !m.IsRunningKey(QwdttKey) {
+		return nil
+	}
+	pws := make([]string, 0, len(byPassword))
+	for pw := range byPassword {
+		pws = append(pws, pw)
+	}
+	sort.Strings(pws)
+	return m.foldQwdttClients(tag, pws, byPassword, ReadQwdttEntryStats(configDir, pws), time.Now())
+}
+
+func (m *Manager) foldQwdttClients(tag string, pws []string, byPassword map[string]string, stats map[string]QwdttEntryStats, now time.Time) []QwdttClientTraffic {
+	out := make([]QwdttClientTraffic, 0, len(stats))
+	for _, pw := range pws {
+		st, ok := stats[pw]
+		if !ok {
+			continue
+		}
+		email := byPassword[pw]
+		dUp, dDown, lastIO := m.foldDelta(QwdttKey+"-client:"+tag+":"+email, st.Up, st.Down, true, now)
+		out = append(out, QwdttClientTraffic{
+			Email:  email,
+			Up:     dUp,
+			Down:   dDown,
+			Online: sidecarOnline(lastIO, now),
+		})
+	}
+	return out
+}
+
+// CollectWgosocksTraffic meters one wgosocks inbound via /proc/<pid>/io
+// deltas (same relay shortcut as olcRTC/tproxy).
+func (m *Manager) CollectWgosocksTraffic(key, tag string) SidecarTraffic {
+	return m.collectProcIO(key, tag)
+}
+
+// CollectCsqttTraffic meters the singleton csqtt core via /proc/<pid>/io
+// deltas (same relay shortcut as olcRTC/tproxy).
+func (m *Manager) CollectCsqttTraffic(tag string) SidecarTraffic {
+	return m.collectProcIO(CsqttKey, tag)
+}
+
+// CollectMasterdnsTraffic meters the singleton masterdns core (same shortcut).
+func (m *Manager) CollectMasterdnsTraffic(tag string) SidecarTraffic {
+	return m.collectProcIO(MasterdnsKey, tag)
+}
+
+// CollectAivpnTraffic meters the singleton aivpn core (same shortcut).
+func (m *Manager) CollectAivpnTraffic(tag string) SidecarTraffic {
+	return m.collectProcIO(AivpnKey, tag)
+}
+
+// CollectOpenfluxTraffic meters one openflux inbound (per-inbound key).
+func (m *Manager) CollectOpenfluxTraffic(key, tag string) SidecarTraffic {
+	return m.collectProcIO(key, tag)
 }

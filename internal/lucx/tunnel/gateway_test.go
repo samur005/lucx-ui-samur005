@@ -31,19 +31,21 @@ func TestRenderGatewayCaddyfile_SNIAndDrop(t *testing.T) {
 		"proxy 127.0.0.1:1443",
 		"tls sni vpn.example.com",
 		"proxy 127.0.0.1:8443",
-		"proxy 127.0.0.1:1",
 		"proxy_protocol v1",
 	} {
 		if !strings.Contains(got, need) {
 			t.Fatalf("missing %q:\n%s", need, got)
 		}
 	}
+	if strings.Contains(got, "proxy 127.0.0.1:1\n") || strings.Contains(got, "proxy 127.0.0.1:1 {") {
+		t.Fatalf("empty fallback dials a dead port and caddy logs every hit:\n%s", got)
+	}
 	if strings.Count(got, "tls sni www.microsoft.com") != 1 {
 		t.Fatalf("duplicate SNI:\n%s", got)
 	}
-	got = RenderGatewayCaddyfile(443, []GatewayRoute{{SNI: "vpn.example.com", Dest: "127.0.0.1:8443"}}, "127.0.0.1:8443", "")
-	if strings.Count(got, "proxy 127.0.0.1:8443") < 1 {
-		t.Fatalf("cover fallback:\n%s", got)
+	got = RenderGatewayCaddyfile(443, []GatewayRoute{{SNI: "vpn.example.com", Dest: "127.0.0.1:8443"}}, "127.0.0.1:9", "")
+	if !strings.Contains(got, "proxy 127.0.0.1:9") {
+		t.Fatalf("real fallback must stay:\n%s", got)
 	}
 }
 
@@ -427,6 +429,46 @@ func TestRoutesFromPreview_AllRealitySNIs(t *testing.T) {
 	}
 }
 
+// Issue #171: one selected REALITY row + one selected site front sharing the
+// operator's own name clash unless the REALITY side steals from the site;
+// the route for that name then goes to Xray, not to the site front.
+func TestSelfSniRealityPair(t *testing.T) {
+	rows := []PreviewRow{
+		{InboundID: 1, SNI: "node.example.com", SNILocked: true, NewPort: 1443},
+		{InboundID: 2, Class: ClassCaddy, SNI: "node.example.com", NewPort: 8443},
+	}
+	sel := map[int]bool{1: true, 2: true}
+
+	if got := SNIClash(rows, sel); got != "node.example.com" {
+		t.Fatalf("no opt-in — must clash, got %q", got)
+	}
+	if got := SelfSniRealitySNI(rows, sel, nil); got != "" {
+		t.Fatalf("no steal, no allowance: %q", got)
+	}
+
+	rows[0].StealDest = "127.0.0.1:8443"
+	if got := SelfSniRealitySNI(rows, sel, nil); got != "node.example.com" {
+		t.Fatalf("pre-marked steal (dest points back here) must allow the pair: %q", got)
+	}
+	if got := SNIClashAllow(rows, sel, SelfSniRealitySNI(rows, sel, nil)); got != "" {
+		t.Fatalf("allowed pair must not clash: %q", got)
+	}
+	routes := RoutesFromPreview(rows, sel)
+	if len(routes) != 1 || routes[0].Dest != gatewayLoopbackDest(1443) {
+		t.Fatalf("REALITY row must win the shared SNI route: %+v", routes)
+	}
+
+	rows2 := append(append([]PreviewRow(nil), rows...), PreviewRow{InboundID: 3, SNI: "node.example.com", SNILocked: true, NewPort: 2443})
+	if got := SelfSniRealitySNI(rows2, map[int]bool{1: true, 2: true, 3: true}, nil); got != "" {
+		t.Fatalf("two REALITY rows on one name stay ambiguous: %q", got)
+	}
+
+	rows[0].StealDest = ""
+	if got := SelfSniRealitySNI(rows, sel, map[int]bool{1: true}); got != "node.example.com" {
+		t.Fatalf("explicit req.Steal must allow the pair: %q", got)
+	}
+}
+
 func TestGatewayInstance_DisabledUntilSnapshot(t *testing.T) {
 	ib := &model.Inbound{Id: 9, Protocol: model.Gateway, Enable: true, Port: 443, Settings: `{}`}
 	inst, ok := GatewayInstanceFromInbound(ib, nil, nil, "", "")
@@ -532,9 +574,10 @@ func TestRenderUnifiedGatewayCaddyfile(t *testing.T) {
 		{SNI: "naive.example.com", Dest: "127.0.0.1:8443", Chan: "naive-1"},
 		{SNI: "vless.example.com", Dest: "127.0.0.1:1443"},
 		{SNI: "any.example.com", Dest: "127.0.0.1:1444", NoProxy: true},
-	}, "cover-2", "203.0.113.5", sites)
+	}, "cover-2", []string{"203.0.113.5"}, sites)
 	for _, need := range []string{
 		"auto_https off",
+		"grace_period 1s",
 		"protocols h1 h2",
 		"203.0.113.5:443",
 		"matching_timeout 15s",
@@ -555,9 +598,9 @@ func TestRenderUnifiedGatewayCaddyfile(t *testing.T) {
 func TestRenderUnifiedGatewayCaddyfile_NoFallbackDrops(t *testing.T) {
 	got := RenderUnifiedGatewayCaddyfile(443, []GatewayRoute{
 		{SNI: "a.example.com", Dest: "127.0.0.1:8443", Chan: "naive-1"},
-	}, "", "", nil)
-	if !strings.Contains(got, "proxy 127.0.0.1:1") {
-		t.Fatalf("expected drop fallback:\n%s", got)
+	}, "", nil, nil)
+	if strings.Contains(got, "proxy 127.0.0.1:1\n") || strings.Contains(got, "proxy 127.0.0.1:1 {") {
+		t.Fatalf("empty fallback dials a dead port and caddy logs every hit:\n%s", got)
 	}
 }
 
@@ -609,6 +652,52 @@ func TestBuildPreview_SetsChan(t *testing.T) {
 	}
 }
 
+func TestFillEmptyHomeReplacesBlankHOME(t *testing.T) {
+	got := fillEmptyHome([]string{"HOME=", "XDG_CONFIG_HOME=", "PATH=/bin"}, "/var/lib/x-ui")
+	home, xdg := "", ""
+	for _, e := range got {
+		k, v, _ := strings.Cut(e, "=")
+		switch k {
+		case "HOME":
+			if home != "" {
+				t.Fatalf("duplicate HOME: %v", got)
+			}
+			home = v
+		case "XDG_CONFIG_HOME":
+			xdg = v
+		}
+	}
+	if home != "/var/lib/x-ui" || xdg != "/var/lib/x-ui" {
+		t.Fatalf("home=%q xdg=%q env=%v", home, xdg, got)
+	}
+	kept := fillEmptyHome([]string{"HOME=/root"}, "/var/lib/x-ui")
+	if !strings.Contains(strings.Join(kept, "\n"), "HOME=/root") {
+		t.Fatalf("must keep a set HOME: %v", kept)
+	}
+}
+
+func TestGatewayInstance_DropsL4HTTPWhenSiteMissing(t *testing.T) {
+	stubGatewayChan(t, true)
+	cover := &model.Inbound{
+		Id: 2, Protocol: model.Cover, Port: 8443, Enable: true, Listen: "127.0.0.1",
+		Settings: `{"hostname":"cov.example.com","siteSource":"upstream","siteUpstream":"http://127.0.0.1:8080"}`,
+	}
+	gw := &model.Inbound{
+		Id: 3, Protocol: model.Gateway, Port: 443, Enable: true,
+		Settings: `{"enabled":true,"unified":true,"routes":[{"sni":"cov.example.com","dest":"127.0.0.1:8443","chan":"cover-2"},{"sni":"v.example.com","dest":"127.0.0.1:1443"}],"snapshot":[{"inboundId":2}]}`,
+	}
+	inst, ok := GatewayInstanceFromInbound(gw, []*model.Inbound{cover}, nil, "/no/such.crt", "/no/such.key")
+	if !ok || !inst.Enabled {
+		t.Fatalf("ok=%v enabled=%v", ok, inst.Enabled)
+	}
+	if strings.Contains(inst.ConfigText, "l4http cover-2") {
+		t.Fatalf("dead cover still routed:\n%s", inst.ConfigText)
+	}
+	if !strings.Contains(inst.ConfigText, "tls sni v.example.com") {
+		t.Fatalf("passthrough route dropped:\n%s", inst.ConfigText)
+	}
+}
+
 func stubGatewayChan(t *testing.T, ok bool) {
 	t.Helper()
 	old := GatewaySupportsChan
@@ -650,6 +739,42 @@ func TestGatewayInstance_UnifiedSites(t *testing.T) {
 	}
 	if inst.FingerprintExtra == "" {
 		t.Fatalf("no cert fingerprint")
+	}
+}
+
+func TestGatewayInstance_UnifiedCoverWithMultipleNaives(t *testing.T) {
+	stubGatewayChan(t, true)
+	cert, key := writeTestCert(t, t.TempDir(), time.Now().Add(24*time.Hour), "cov.example.com")
+	cover := &model.Inbound{
+		Id: 2, Protocol: model.Cover, Port: 8443, Enable: true, Listen: "127.0.0.1",
+		Settings: `{"hostname":"cov.example.com","siteSource":"upstream","siteUpstream":"http://127.0.0.1:8080"}`,
+	}
+	first := &model.Inbound{
+		Id: 3, Protocol: model.Naive, Port: 3443, Enable: true, Tag: "naive-first",
+		Settings: `{"domain":"cov.example.com","behindCover":true,"hideOn443":true,"authUser":"u1","authPass":"p1","probeResistance":true,"routeThroughXray":true,"routeXrayPort":34501}`,
+	}
+	second := &model.Inbound{
+		Id: 4, Protocol: model.Naive, Port: 4443, Enable: true, Tag: "naive-second",
+		Settings: `{"domain":"cov.example.com","behindCover":true,"hideOn443":true,"authUser":"u2","authPass":"p2","probeResistance":true,"routeThroughXray":true,"routeXrayPort":34502}`,
+	}
+	gw := &model.Inbound{
+		Id: 9, Protocol: model.Gateway, Port: 443, Enable: true,
+		Settings: `{"enabled":true,"publicHost":"cov.example.com","unified":true,"routes":[{"sni":"cov.example.com","dest":"127.0.0.1:8443","chan":"cover-2"}],"snapshot":[{"inboundId":2}]}`,
+	}
+	inst, ok := GatewayInstanceFromInbound(gw, []*model.Inbound{cover, first, second}, []byte("secret"), cert, key)
+	if !ok || !inst.Enabled {
+		t.Fatal("gateway is not enabled")
+	}
+	if strings.Count(inst.ConfigText, "forward_proxy @naiveConnect {") != 2 {
+		t.Fatal("expected two independent handlers in the gateway")
+	}
+	for _, port := range []string{"34501", "34502"} {
+		if !strings.Contains(inst.ConfigText, "@127.0.0.1:"+port) {
+			t.Fatalf("missing Xray bridge %s", port)
+		}
+	}
+	if !strings.Contains(inst.ConfigText, "l4http cover-2") {
+		t.Fatal("missing shared Cover listener")
 	}
 }
 

@@ -67,6 +67,13 @@ type Instance struct {
 	// health probes. Zero disables the probes (running status only).
 	ProbePort int
 
+	// RunUid launches the child under this uid (Linux only). The routed
+	// anytls shares the lucx-mtproxy uid so the shared uid-REDIRECT egress
+	// bridge (23990) can match its outbound TCP; zero keeps the panel user.
+	// Routed instances also carry the cert/key as ExtraFiles copies so the
+	// uid can read them where the panel-side originals are root-only.
+	RunUid int
+
 	// RouteThroughXray (qWDTT): policy-route kernel TUN ifaces into an Xray
 	// TUN inbound instead of the binary's MASQUERADE. TunName / RouteTable /
 	// RouteIfaces are set only when true; Fingerprint includes them so a
@@ -110,7 +117,7 @@ func (inst Instance) Fingerprint() string {
 			strings.Join(inst.Args, "\x00") + "\x00" +
 			extra + "\x00" +
 			inst.FingerprintExtra + "\x00" +
-			fmt.Sprintf("rtx=%v|tun=%s|tbl=%d", inst.RouteThroughXray, inst.TunName, inst.RouteTable),
+			fmt.Sprintf("rtx=%v|tun=%s|tbl=%d|uid=%d", inst.RouteThroughXray, inst.TunName, inst.RouteTable, inst.RunUid),
 	))
 	return hex.EncodeToString(sum[:16])
 }
@@ -143,8 +150,9 @@ type managed struct {
 // it is a map lookup or a field read, never process I/O. Per-key lifecycle
 // work runs under managed.opMu, taken after mu has been released.
 type Manager struct {
-	mu    sync.Mutex
-	swept bool
+	mu       sync.Mutex
+	swept    bool
+	keyLocks sync.Map
 	// sweepEnabled is set only on the shared instance built by GetManager.
 	// The orphan sweep SIGKILLs every process named like one of our cores,
 	// which is right for the running panel and very wrong for `go test` on a
@@ -156,6 +164,13 @@ type Manager struct {
 	trustTunnelTraffic map[string]*trustTunnelCursor
 	anytlsTraffic      map[string]*anytlsCursor
 	sidecarDelta       map[string]*deltaCursor
+}
+
+func (m *Manager) lockKey(key string) func() {
+	value, _ := m.keyLocks.LoadOrStore(key, &sync.Mutex{})
+	lock := value.(*sync.Mutex)
+	lock.Lock()
+	return lock.Unlock
 }
 
 func newManager() *Manager {
@@ -240,6 +255,8 @@ func (m *Manager) Ensure(inst Instance) error {
 	}
 	m.sweepOrphans()
 	key := inst.ManageKey()
+	unlock := m.lockKey(key)
+	defer unlock()
 	mc := m.acquire(key)
 	mc.opMu.Lock()
 	defer mc.opMu.Unlock()
@@ -262,6 +279,9 @@ func (m *Manager) Ensure(inst Instance) error {
 	if mc.proc != nil && mc.proc.IsRunning() {
 		if fp == mc.fp {
 			return nil
+		}
+		if mc.fp != "" {
+			logger.Infof("tunnel: %s config changed, restarting", key)
 		}
 		if err := mc.proc.Stop(); err != nil {
 			logger.Warningf("tunnel: stop before restart of %s failed: %v", key, err)
@@ -305,6 +325,8 @@ func (m *Manager) Remove(key string) {
 	if key == "" {
 		return
 	}
+	unlock := m.lockKey(key)
+	defer unlock()
 	m.mu.Lock()
 	mc, ok := m.cores[key]
 	delete(m.cores, key)
@@ -330,10 +352,24 @@ func (m *Manager) Remove(key string) {
 // No-op for legacy single-core keys (naive / olcrtc / qwdtt without suffix).
 // CSQTT is the exception: csqtt.db.main_device_id survives a delete otherwise.
 func removeManagedFiles(key string) {
-	if key == CsqttKey {
-		p := dataDirFor(CsqttKey, Csqtt)
+	if key == CsqttKey || key == MasterdnsKey || key == AivpnKey {
+		name := Csqtt
+		switch key {
+		case MasterdnsKey:
+			name = Masterdns
+		case AivpnKey:
+			name = Aivpn
+		}
+		p := dataDirFor(key, name)
 		if err := os.RemoveAll(p); err != nil && !os.IsNotExist(err) {
 			logger.Warningf("tunnel: remove %s: %v", p, err)
+		}
+		// Rendered server TOML/JSON + secret live in the work dir (not the data
+		// dir); single-credential keys keep them until the inbound is gone.
+		for _, extra := range workDirFilesForSingleInstanceKey(key) {
+			if err := os.Remove(extra); err != nil && !os.IsNotExist(err) {
+				logger.Warningf("tunnel: remove %s: %v", extra, err)
+			}
 		}
 		return
 	}
@@ -358,6 +394,10 @@ func removeManagedFiles(key string) {
 		core = Tproxy
 	case strings.HasPrefix(key, "mtproxy-"):
 		core = Mtproxy
+	case strings.HasPrefix(key, "telemt-"):
+		core = Telemt
+	case strings.HasPrefix(key, "mtproto-zig-"):
+		core = MtprotoZig
 	case strings.HasPrefix(key, "naiveout-"):
 		core = NaiveClient
 	case strings.HasPrefix(key, "naive-"):
@@ -366,10 +406,18 @@ func removeManagedFiles(key string) {
 		core = TrustTunnelClient
 	case strings.HasPrefix(key, "olcrtc-"):
 		core = Olcrtc
+	case strings.HasPrefix(key, "openflux-"):
+		core = Openflux
 	default:
 		return
 	}
 	paths := []string{configPathFor(key, core)}
+	if core == Anytls {
+		paths = append(paths,
+			filepath.Join(workDir(), key+"-cert.pem"),
+			filepath.Join(workDir(), key+"-key.pem"),
+		)
+	}
 	if core == TrustTunnel {
 		paths = append(paths,
 			filepath.Join(workDir(), trustTunnelHostsFileName(key)),
@@ -380,6 +428,12 @@ func removeManagedFiles(key string) {
 	if core == Tproxy {
 		paths = append(paths, filepath.Join(workDir(), key+"-profiles.json"))
 	}
+	if core == Mtproxy {
+		paths = append(paths, filepath.Join(workDir(), key+"-secret"))
+	}
+	if core == Openflux {
+		paths = append(paths, filepath.Join(workDir(), key+"-secret.txt"))
+	}
 	paths = append(paths, dataDirFor(key, core))
 	for _, p := range paths {
 		if err := os.RemoveAll(p); err != nil && !os.IsNotExist(err) {
@@ -388,8 +442,20 @@ func removeManagedFiles(key string) {
 	}
 }
 
+// workDirFilesForSingleInstanceKey returns rendered working files of the
+// single-credential sidecars that live in the shared work dir.
+func workDirFilesForSingleInstanceKey(key string) []string {
+	if strings.HasPrefix(key, "masterdns") {
+		return []string{key + ".toml", key + "-secret.txt"}
+	}
+	if strings.HasPrefix(key, "aivpn") {
+		return []string{key + ".json"}
+	}
+	return nil
+}
+
 func isMultiInstanceKey(key string) bool {
-	for _, p := range []string{"trusttunnel-", "mieru-", "naive-", "olcrtc-", "anytls-", "tproxycaddy-", "cover-", "tproxy-", "mtproxy-", "naiveout-", "mieruout-", "ttout-"} {
+	for _, p := range []string{"trusttunnel-", "mieru-", "naive-", "olcrtc-", "openflux-", "anytls-", "tproxycaddy-", "cover-", "tproxy-", "mtproxy-", "naiveout-", "mieruout-", "ttout-"} {
 		if strings.HasPrefix(key, p) && len(key) > len(p) {
 			return true
 		}
@@ -459,6 +525,8 @@ func (m *Manager) Stop(core Name) error {
 
 // StopKey terminates one managed key if running.
 func (m *Manager) StopKey(key string) error {
+	unlock := m.lockKey(key)
+	defer unlock()
 	mc := m.acquire(key)
 	mc.opMu.Lock()
 	defer mc.opMu.Unlock()
@@ -483,6 +551,14 @@ func (m *Manager) StopAll() {
 		wg.Add(1)
 		go func(key string, mc *managed) {
 			defer wg.Done()
+			unlock := m.lockKey(key)
+			defer unlock()
+			m.mu.Lock()
+			current := m.cores[key] == mc
+			m.mu.Unlock()
+			if !current {
+				return
+			}
 			mc.opMu.Lock()
 			defer mc.opMu.Unlock()
 			if mc.proc != nil && mc.proc.IsRunning() {
@@ -653,6 +729,10 @@ func (m *Manager) ReconcileOlcrtc(want []Instance) {
 	m.ReconcileWanted(Olcrtc, "olcrtc-", string(Olcrtc), want)
 }
 
+func (m *Manager) ReconcileOpenflux(want []Instance) {
+	m.ReconcileWanted(Openflux, "openflux-", string(Openflux), want)
+}
+
 // ReconcileMieru drives every desired mieru inbound instance.
 func (m *Manager) ReconcileMieru(want []Instance) {
 	m.ReconcileWanted(Mieru, "mieru-", string(Mieru), want)
@@ -676,6 +756,12 @@ func (m *Manager) ReconcileMtproxy(want []Instance) {
 	m.ReconcileWanted(Mtproxy, "mtproxy-", string(Mtproxy), want)
 }
 
+// ReconcileMtprotoZig drives every desired MTProto-Zig WEB backend instance
+// (keys mtproto-zig-<id>). No legacy single-instance key exists for this core.
+func (m *Manager) ReconcileMtprotoZig(want []Instance) {
+	m.ReconcileWanted(MtprotoZig, "mtproto-zig-", "", want)
+}
+
 func (m *Manager) ReconcileTproxyCaddy(want []Instance) {
 	m.ReconcileWanted(TproxyCaddy, "tproxycaddy-", string(TproxyCaddy), want)
 }
@@ -686,6 +772,17 @@ func (m *Manager) ReconcileCover(want []Instance) {
 
 func (m *Manager) ReconcileGateway(want []Instance) {
 	m.ReconcileWanted(Gateway, "gateway-", string(Gateway), want)
+}
+
+// ReconcileWgo drives the WG-transport obfuscation processes of kernel
+// WireGuard inbounds (keys wgo-<id>).
+func (m *Manager) ReconcileWgo(want []Instance) {
+	m.ReconcileWanted(Wgo, "wgo-", string(Wgo), want)
+}
+
+// ReconcileWgosocks drives every desired wgosocks SOCKS5-exit inbound.
+func (m *Manager) ReconcileWgosocks(want []Instance) {
+	m.ReconcileWanted(Wgosocks, "wgosocks-", string(Wgosocks), want)
 }
 
 // ReconcileWanted Ensures each wanted instance of core and Removes orphan
@@ -774,6 +871,18 @@ func writeFileIfChanged(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o600)
 }
 
+// ensureExecutable adds the exec bits when the binary has none. chmod(2) on a
+// file the caller does not own needs CAP_FOWNER, which the sandbox bounding
+// set (install.sh drop-in) does not grant, and the release tarball unpacks
+// sidecars owned by the CI runner uid. An executable binary needs no chmod,
+// so a foreign-owned one must still start.
+func ensureExecutable(bin string, info os.FileInfo, chmod func(string, os.FileMode) error) error {
+	if info.Mode().Perm()&0o111 != 0 {
+		return nil
+	}
+	return chmod(bin, 0o755)
+}
+
 func (m *Manager) start(inst Instance, mc *managed) error {
 	bin := inst.Core.BinaryPath()
 	info, err := os.Stat(bin)
@@ -781,13 +890,37 @@ func (m *Manager) start(inst Instance, mc *managed) error {
 		return fmt.Errorf("tunnel: %s binary not found at %s", inst.Core.DisplayName(), bin)
 	}
 	if runtime.GOOS != "windows" {
-		if err := os.Chmod(bin, 0o755); err != nil {
+		if err := ensureExecutable(bin, info, os.Chmod); err != nil {
 			return fmt.Errorf("tunnel: make %s executable: %w", bin, err)
 		}
 	}
 	key := inst.ManageKey()
-	if err := os.MkdirAll(dataDirFor(key, inst.Core), 0o700); err != nil {
+	if err := mkdirPrivate(dataDirFor(key, inst.Core)); err != nil {
 		return fmt.Errorf("tunnel: create data dir: %w", err)
+	}
+	// Routed instance: chown its assets (extra files like the cert copies and
+	// the data dir) to the bridge uid, then hand the uid to the process.
+	// Chown failure = the sandbox lacks CAP_CHOWN (old unit): fall back to
+	// running as root — egress stays direct until the unit is refreshed.
+	if inst.RunUid > 0 {
+		if err := ensureWorkDirTraversable(); err != nil {
+			logger.Warningf("tunnel: %s: %s not reachable for the run-as uid: %v", key, workDir(), err)
+		}
+		paths := make([]string, 0, len(inst.ExtraFiles)+1)
+		for name := range inst.ExtraFiles {
+			paths = append(paths, filepath.Join(workDir(), name))
+		}
+		paths = append(paths, dataDirFor(key, inst.Core))
+		gid, err := prepareRunAssets(paths, inst.RunUid)
+		if err != nil {
+			logger.Warningf("tunnel: %s routed egress: chown failed (%v), running as root with direct egress — refresh the unit/drop-in (CAP_CHOWN)", key, err)
+			mc.proc.SetRunUid(0, 0)
+		} else {
+			mc.proc.SetRunUid(inst.RunUid, gid)
+		}
+	} else {
+		// A previous routed lifecycle may have left credentials on the proc.
+		mc.proc.SetRunUid(0, 0)
 	}
 
 	cfgPath := configPathFor(key, inst.Core)
@@ -818,10 +951,18 @@ func (m *Manager) start(inst Instance, mc *managed) error {
 		// trusttunnel_endpoint <vpn.toml> <hosts.toml>; companion files
 		// (credentials/rules) are referenced from within vpn.toml.
 		args = []string{cfgPath, filepath.Join(workDir(), trustTunnelHostsFileName(key))}
+	case inst.Core == Wgo, inst.Core == Wgosocks:
+		// wgobfs takes an INI config path (Phobos fork of wg-obfuscator).
+		args = []string{"-c", cfgPath}
+	case inst.Core == Telemt:
+		args = []string{cfgPath}
+	case inst.Core == MtprotoZig:
+		args = []string{cfgPath}
 	default:
 		return fmt.Errorf("tunnel: no start args for core %q", inst.Core)
 	}
 	env := append(os.Environ(), "XDG_DATA_HOME="+absPath(dataDirFor(key, inst.Core)))
+	env = fillEmptyHome(env, absPath(dataDirFor(key, inst.Core)))
 	if inst.Core == Mieru {
 		env = append(env,
 			"MITA_CONFIG_JSON_FILE="+absPath(cfgPath),
@@ -837,6 +978,42 @@ func (m *Manager) start(inst Instance, mc *managed) error {
 		return fmt.Errorf("tunnel: start %s: %w", key, err)
 	}
 	return nil
+}
+
+func fillEmptyHome(env []string, home string) []string {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return env
+	}
+	hasHome, hasXDG := false, false
+	out := make([]string, 0, len(env)+2)
+	for _, e := range env {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok {
+			out = append(out, e)
+			continue
+		}
+		switch k {
+		case "HOME":
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			hasHome = true
+		case "XDG_CONFIG_HOME":
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			hasXDG = true
+		}
+		out = append(out, e)
+	}
+	if !hasHome {
+		out = append(out, "HOME="+home)
+	}
+	if !hasXDG && !hasHome {
+		out = append(out, "XDG_CONFIG_HOME="+home)
+	}
+	return out
 }
 
 func extraArgsSafe(extra string) ([]string, error) {

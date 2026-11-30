@@ -108,7 +108,13 @@ const statusPayloadSchema = {
     publicIP: {
       type: 'object',
       required: ['ipv4', 'ipv6'],
-      properties: { ipv4: { type: 'string' }, ipv6: { type: 'string' } },
+      properties: {
+        ipv4: { type: 'string' },
+        ipv6: { type: 'string' },
+        // LUCX-HOOK: other public IPs bound to the host interfaces
+        extra: { type: 'array', items: { type: 'string' } },
+        // END LUCX-HOOK
+      },
     },
     appStats: {
       type: 'object',
@@ -120,21 +126,48 @@ const statusPayloadSchema = {
 
 const trafficPayloadSchema = {
   type: 'object',
-  required: ['onlineClients', 'onlineByGuid', 'activeInbounds', 'lastOnlineMap'],
   properties: {
     traffics: { type: 'array', items: { $ref: '#/components/schemas/Traffic' } },
     clientTraffics: { type: 'array', items: { $ref: '#/components/schemas/ClientTraffic' } },
+    clientTrafficSource: {
+      type: 'string',
+      enum: ['xray', 'tuic', 'node'],
+      description:
+        'Present for native TUIC samples and for clients served by managed nodes; omitted Xray samples default to xray.',
+    },
+    clientTrafficIntervalMs: {
+      type: 'integer',
+      description: 'Sampling interval used to calculate client speed, in milliseconds.',
+    },
     nodeTraffics: {
       type: 'array',
       nullable: true,
       items: { $ref: '#/components/schemas/Traffic' },
+    },
+    nodeClientTraffics: {
+      type: 'array',
+      nullable: true,
+      items: { $ref: '#/components/schemas/ClientTraffic' },
     },
     onlineClients: stringArray,
     onlineByGuid: stringArrayMap,
     activeInbounds: stringArrayMap,
     lastOnlineMap: timestampMap,
   },
-  oneOf: [{ required: ['traffics', 'clientTraffics'] }, { required: ['nodeTraffics'] }],
+  oneOf: [
+    {
+      required: [
+        'traffics',
+        'clientTraffics',
+        'onlineClients',
+        'onlineByGuid',
+        'activeInbounds',
+        'lastOnlineMap',
+      ],
+    },
+    { required: ['nodeTraffics'] },
+    { required: ['clientTraffics', 'clientTrafficSource', 'clientTrafficIntervalMs'] },
+  ],
 };
 
 const clientStatsPayloadSchema = {
@@ -196,7 +229,9 @@ export function buildWebSocketEvents(
           udpCount: 8,
           netIO: { up: 1048576, down: 2097152, pktUp: 100, pktDown: 200 },
           netTraffic: { sent: 4096, recv: 8192, pktSent: 10, pktRecv: 20 },
-          publicIP: { ipv4: '192.0.2.1', ipv6: '2001:db8::1' },
+          // LUCX-HOOK: example includes extra interface IPs
+          publicIP: { ipv4: '192.0.2.1', ipv6: '2001:db8::1', extra: ['192.0.2.2'] },
+          // END LUCX-HOOK
           appStats: { threads: 16, mem: 67108864, uptime: 3600 },
         },
         time: timestamp,
@@ -205,7 +240,7 @@ export function buildWebSocketEvents(
     {
       type: 'traffic',
       summary:
-        'Live traffic deltas plus online, per-node and last-online maps. Local polls send traffics/clientTraffics; node polls send nodeTraffics.',
+        'Live traffic deltas plus online, per-node and last-online maps. Local polls send traffics/clientTraffics (TUIC adds source-tagged client deltas with their sampling interval); node polls send nodeTraffics/nodeClientTraffics.',
       payloadSchema: trafficPayloadSchema,
       example: {
         type: 'traffic',
