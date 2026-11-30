@@ -1,12 +1,16 @@
 <!-- LUCX-HOOK: LucX-UI fork README — Streamlined RU README. Keep in sync with LICENSING.md and AGENTS.md. -->
 # LucX-UI
 
+> **Форк [samur005/lucx-ui-samur005](https://github.com/samur005/lucx-ui-samur005)** на базе апстрима [AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui).
+> Установка и обновление качают **готовые бинарники из GitHub Releases этого репозитория** — на сервере не нужны Go, Node и компиляция.
+> Дополнительно к апстриму: QWDTT master↔node / `passwords.json`, генератор vk_hash, шаблоны VLESS, Android APK, `scripts/lucx.sh`. Подробности: [README.ru_RU.md](README.ru_RU.md), [docs/FORK.md](docs/FORK.md).
+
 > **Продвинутая панель Xray** — AmneziaWG (ядро + родной, до 3.1), импорт существующего AWG, туннельные сайдкары и sidecar outbounds (NaiveProxy · olcRTC · qWDTT · CSQTT · mieru · TrustTunnel · AnyTLS · AIVPN · Telegram WEB proxy), подписки Clash / Amnezia `vpn://` / Happ, RoscomVPN geo + Happ routing.
 
 <p align="center">
-  <a href="https://github.com/AlexeyLCP/lucx-ui/releases"><img src="https://img.shields.io/github/v/release/AlexeyLCP/lucx-ui" alt="Release"></a>
-  <a href="https://github.com/AlexeyLCP/lucx-ui/actions"><img src="https://img.shields.io/github/actions/workflow/status/AlexeyLCP/lucx-ui/release.yml.svg" alt="Build"></a>
-  <a href="https://github.com/AlexeyLCP/lucx-ui/releases/latest"><img src="https://img.shields.io/github/downloads/AlexeyLCP/lucx-ui/total.svg" alt="Downloads"></a>
+  <a href="https://github.com/samur005/lucx-ui-samur005/releases"><img src="https://img.shields.io/github/v/release/samur005/lucx-ui-samur005" alt="Release"></a>
+  <a href="https://github.com/samur005/lucx-ui-samur005/actions"><img src="https://img.shields.io/github/actions/workflow/status/samur005/lucx-ui-samur005/release.yml.svg" alt="Build"></a>
+  <a href="https://github.com/samur005/lucx-ui-samur005/releases/latest"><img src="https://img.shields.io/github/downloads/samur005/lucx-ui-samur005/total.svg" alt="Downloads"></a>
   <a href="docs/LICENSING.md"><img src="https://img.shields.io/badge/license-GPL--3.0%20%2B%20PolyForm--NC-blue" alt="License"></a>
   <a href="https://yoomoney.ru/to/41001989176429"><img src="https://img.shields.io/badge/donate-☕-yellow" alt="Donate"></a>
   <a href="https://boosty.to/alexeylcp"><img src="https://img.shields.io/badge/boosty-subscribe-orange" alt="Boosty"></a>
@@ -29,31 +33,29 @@
 
 ## ⚡ Быстрый старт
 
-Установка одной командой на **Linux (Ubuntu / Debian / CentOS / AlmaLinux / Arch и др.)**:
+Установка одной командой на **Linux (Ubuntu / Debian / CentOS / AlmaLinux / Arch и др.)**. Скрипт ставит готовый пакет `x-ui-linux-<arch>.tar.gz` из [Releases](https://github.com/samur005/lucx-ui-samur005/releases/latest) этого форка (Go/Node на сервере не нужны):
 
 ```bash
-bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install.sh)
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 
-Если GitHub недоступен — те же файлы можно взять с Яндекса (SourceCraft). Токены и git не нужны: панель, geo-файлы и скрипты скачиваются одним архивом:
+Обновление уже установленной панели: `x-ui update` или кнопка Update в панели — оба берут тот же `/releases/latest`. Фиксированная версия: `bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh) v3.12.0-lucx.386`.
 
-```bash
-mkdir -p /tmp/lucx-dist && curl -fsSL https://codeload.sourcecraft.tech/alexeylcp/lucx-ui/tarball/refs/heads/dist | tar -xz --strip-components=1 -C /tmp/lucx-dist && sudo bash /tmp/lucx-dist/install.sh --yandex
-```
-
-Дальше `x-ui update` качает обновления оттуда же (источник записывается в `/etc/x-ui/install-source`).
+Официальный апстрим без фич форка — [AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui). Если GitHub недоступен, у апстрима есть зеркало SourceCraft (`install.sh --yandex`); у этого форка готовые сборки публикуются только в GitHub Releases.
 
 <details>
 <summary><b>🛠️ Дополнительные варианты установки (Cloud-Init, Docker, PostgreSQL, Env Vars)</b></summary>
 
 ### Автоматическая установка (Cloud-Init)
 ```bash
-XUI_NONINTERACTIVE=1 bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install.sh)
+XUI_NONINTERACTIVE=1 bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 Учётные данные сохраняются в `/etc/x-ui/install-result.env`.
 
 ### Docker
-Образы собираются на каждый релизный тег (`ghcr.io/alexeylcp/lucx-ui`):
+Образы `ghcr.io/alexeylcp/lucx-ui` собирает **апстрим** — в них нет фич этого форка. Для форка используйте установку из GitHub Releases выше. Собрать свой образ можно из этого репозитория (`docker compose build`).
+
+Апстримные образы (`ghcr.io/alexeylcp/lucx-ui`):
 
 ```bash
 docker run -d \
@@ -216,7 +218,7 @@ LucX-UI использует ту же схему БД Xray-core / SQLite (ил�
 
 ```bash
 cp /etc/x-ui/x-ui.db /etc/x-ui/x-ui.db.bak
-bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install.sh)
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 
 Установщик автоматически собирает AWG kernel-модуль (`bin/install-awg-module.sh`, DKMS). После установки запустите `x-ui` в консоли, чтобы увидеть версию модуля, и добавляйте AWG inbounds из панели.
@@ -253,7 +255,7 @@ bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install
 
 ```bash
 opkg update && opkg install curl bash
-curl -O https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/bin/lucx-keenetic.sh
+curl -O https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/bin/lucx-keenetic.sh
 bash lucx-keenetic.sh install
 ```
 
@@ -361,7 +363,7 @@ LucX-UI бесплатен для личного использования. **�
 
 | Способ | Реквизиты |
 |---|---|
-| ⭐ **GitHub Star** | [Star AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui) |
+| ⭐ **GitHub Star** | [Star samur005/lucx-ui-samur005](https://github.com/samur005/lucx-ui-samur005) |
 | 🟠 **Boosty** (подписка) | [boosty.to/alexeylcp](https://boosty.to/alexeylcp) |
 | 🟠 **Boosty** (разово) | [boosty.to/alexeylcp/donate](https://boosty.to/alexeylcp/donate) |
 | 🇷🇺 **YooMoney** (RUB, Россия) | [yoomoney.ru/to/41001989176429](https://yoomoney.ru/to/41001989176429) |

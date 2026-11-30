@@ -4,9 +4,17 @@
 Апстрим: https://github.com/AlexeyLCP/lucx-ui  
 English: [FORK.en.md](FORK.en.md)
 
-Этот документ — практическая инструкция по **сборке бинарника с фичами форка**, их использованию и **обновлению без затирания** патчей.
+Этот документ описывает установку форка и его отличия от апстрима.
 
-> **Ветка.** Пока открыт [PR #1](https://github.com/samur005/lucx-ui-samur005/pull/1), клонируйте и собирайте ветку `feat/native-vk-hash-generator`. После merge в `main` используйте `main` (см. команды ниже).
+Готовые пакеты публикуются в [GitHub Releases](https://github.com/samur005/lucx-ui-samur005/releases/latest). На сервере **не нужны** Go, Node и компиляция. Актуальная ветка скриптов — `main`.
+
+```bash
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
+# обновление:
+x-ui update
+```
+
+Ниже — меню `lucx.sh`, описание фич и запасной путь сборки из исходников (`install-fork.sh`).
 
 ---
 
@@ -15,7 +23,7 @@ English: [FORK.en.md](FORK.en.md)
 Одна команда (от root) — интерактивное меню на русском:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/lucx.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/lucx.sh)
 ```
 
 Неинтерактивно: `lucx.sh install|update|uninstall|gh-sync [--no-push] [--no-build]|backup-full|backup-settings`.
@@ -35,7 +43,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/fe
 
 ## Чем форк отличается от апстрима
 
-Стоковый LucX (релизы AlexeyLCP и `install.sh` апстрима) **не включает** перечисленное ниже. Чтобы получить эти возможности, нужна сборка **из этого репозитория**.
+Стоковый LucX (релизы и `install.sh` **апстрима** AlexeyLCP) **не включает** перечисленное ниже. Ставьте и обновляйте панель скриптами **этого** репозитория — они качают готовый бинарник форка из наших GitHub Releases.
 
 ### 1. Native автогенерация vk-hash для qWDTT
 
@@ -141,7 +149,7 @@ Android-приложение qWDTT (SpaceNeuroX) читает тело подп�
 ## Меню обслуживания `lucx.sh`
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/lucx.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/lucx.sh)
 ```
 
 Простое текстовое меню: список пунктов с номерами, выбор — ввод цифры и Enter (ввод читается из `/dev/tty`, работает через `curl | bash`). Подменю тоже нумерованы, `0` — назад/выход. Служебные пункты: `90` — показать все пункты (не только для роли сервера), `91` — dry-run вкл/выкл, `92` — язык RU/EN. Опасные действия спрашивают подтверждение и делают бэкап. Неинтерактивно: `lucx <команда> [--yes] [--dry-run] …`, справка — `lucx help`. Журнал: `/var/log/lucx.log`, ключи облака — `/etc/x-ui/lucx-backup.env` (600).
@@ -198,7 +206,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/fe
 От `root` на Ubuntu/Debian (x86_64 или aarch64):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/install-fork.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/install-fork.sh)
 ```
 
 Скрипт [`scripts/install-fork.sh`](../scripts/install-fork.sh) делает всё то же, что ручные шаги 1–6 ниже:
@@ -220,7 +228,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/fe
 | Переменная | По умолчанию | Смысл |
 | --- | --- | --- |
 | `LUCX_FORK_REPO` | `https://github.com/samur005/lucx-ui-samur005.git` | git-URL форка |
-| `LUCX_BRANCH` | `feat/native-vk-hash-generator` | ветка для сборки (после merge PR #1 — `main`) |
+| `LUCX_BRANCH` | `main` | ветка (`main`) |
 | `LUCX_SRC` | `/usr/local/src/lucx-ui-samur005` | каталог с исходниками |
 | `GO_VER` | `1.27.3` | минимальная версия Go (если `go.mod` требует больше — ставится версия из `go.mod`) |
 | `NODE_VER` | `26.12.0` | какую версию Node ставить, если подходящей (≥ 26) нет |
@@ -228,7 +236,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/fe
 | `LUCX_UFW_OPEN` | `0` | `1` — при активном `ufw` открыть публичные порты `x-ui`/xray |
 | `LUCX_ALLOW_REBOOT` | `0` | `1` — не перехватывать перезагрузку стокового install.sh |
 
-После merge PR #1 в `main` в URL команды замените `feat/native-vk-hash-generator` на `main` и запускайте с `LUCX_BRANCH=main`.
+По умолчанию используется ветка `main`.
 
 Ручная установка по шагам ниже — запасной вариант, если скрипт не подходит.
 
@@ -237,7 +245,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/fe
 Полный сценарий **с нуля** на Ubuntu/Debian от `root`.
 Сток `install.sh` поднимает сервис, БД и порты; **бинарник с vk-hash и «Шаблоны»** ставится только сборкой из [форка](https://github.com/samur005/lucx-ui-samur005).
 
-Пока открыт [PR #1](https://github.com/samur005/lucx-ui-samur005/pull/1) — ветка `feat/native-vk-hash-generator`. После merge в `main` замените имя ветки на `main` во всех командах ниже.
+Используйте ветку `main` во всех командах ниже.
 
 **Требования для сборки:** Go **1.27.3+** (`go.mod`), Node.js **≥ 26** и npm **≥ 11** (`frontend/package.json` / `.nvmrc`).
 
@@ -293,7 +301,7 @@ bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install
 ```bash
 export PATH="/usr/local/go/bin:/usr/local/lib/nodejs/node-v26.12.0-linux-x64/bin:$PATH"
 
-git clone -b feat/native-vk-hash-generator \
+git clone -b main \
   https://github.com/samur005/lucx-ui-samur005.git \
   /usr/local/src/lucx-ui-samur005
 cd /usr/local/src/lucx-ui-samur005
@@ -348,7 +356,7 @@ ufw reload
 
 ```bash
 export PATH="/usr/local/go/bin:/usr/local/lib/nodejs/node-v26.12.0-linux-x64/bin:$PATH"
-git clone -b feat/native-vk-hash-generator \
+git clone -b main \
   https://github.com/samur005/lucx-ui-samur005.git \
   /usr/local/src/lucx-ui-samur005
 cd /usr/local/src/lucx-ui-samur005
@@ -389,7 +397,7 @@ systemctl status x-ui --no-pager
 
 ## Когда у AlexeyLCP вышел новый релиз — обновление форка без потери фич, затем VPS
 
-Канонический порядок из двух частей. Команды ниже — на VPS (или любом клоне) от root в каталоге `/usr/local/src/lucx-ui-samur005`. Пока открыт PR #1 используйте ветку `feat/native-vk-hash-generator`; после merge в `main` замените имя ветки на `main`.
+Канонический порядок из двух частей. Команды ниже — на VPS (или любом клоне) от root в каталоге `/usr/local/src/lucx-ui-samur005`. Пока открыт PR #1 используйте ветку `main`; после merge в `main` замените имя ветки на `main`.
 
 | Действие | Исходники на GitHub | Бинарник на VPS |
 | --- | --- | --- |
@@ -410,15 +418,15 @@ cd /usr/local/src/lucx-ui-samur005
 git remote add upstream https://github.com/AlexeyLCP/lucx-ui.git 2>/dev/null || true
 git fetch origin
 git fetch upstream --tags
-git checkout feat/native-vk-hash-generator
-git pull --ff-only origin feat/native-vk-hash-generator
+git checkout main
+git pull --ff-only origin main
 git merge upstream/main
 ```
 
 **При успешном merge без конфликтов:**
 
 ```bash
-git push origin feat/native-vk-hash-generator
+git push origin main
 ```
 
 **При конфликтах** разрешите их, **сохранив** файлы и логику форка:
@@ -429,18 +437,18 @@ git push origin feat/native-vk-hash-generator
 - `internal/lucx/wbcreator/`, `internal/web/controller/wb_creator.go`, `internal/web/service/olcrtc_wbroom.go` (+ вызов `ensureOlcrtcWbRoom` в `inbound_lucx.go`), `OlcrtcWbPanel.tsx`
 - `docs/FORK.md`
 
-Затем `git add` → `git commit` → `git push origin feat/native-vk-hash-generator`.
+Затем `git add` → `git commit` → `git push origin main`.
 
 На GitHub: **Sync fork → Update** — допустимо; **Discard** — запрещено.
 
-После merge PR #1 в `main` в командах выше используйте `main` вместо `feat/native-vk-hash-generator`.
+После merge PR #1 в `main` в командах выше используйте `main` вместо `main`.
 
 ### Часть 2 — пересобрать панель на VPS (порты не меняются)
 
 **Одной командой:** та же команда быстрой установки делает всю Часть 2 — `git fetch` + `reset --hard` на свежий `origin/<ветка>`, сборку frontend + Go, бэкап и замену бинарника, проверку `systemctl is-active x-ui`:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/install-fork.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/install-fork.sh)
 ```
 
 Локальные правки в `/usr/local/src/lucx-ui-samur005` скрипт убирает в `git stash` (вернуть: `git stash pop`), поэтому сначала запушьте результат Части 1 в форк. Вручную — так:
@@ -450,8 +458,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/fe
 ```bash
 export PATH="/usr/local/lib/nodejs/node-v22.20.0-linux-x64/bin:$PATH"
 cd /usr/local/src/lucx-ui-samur005
-git checkout feat/native-vk-hash-generator
-git pull --ff-only origin feat/native-vk-hash-generator
+git checkout main
+git pull --ff-only origin main
 cd frontend && npm install --no-audit --no-fund && npm run build && cd ..
 go build -o /usr/local/x-ui/x-ui.new .
 systemctl stop x-ui
@@ -476,7 +484,7 @@ ss -tlnp | grep -E '29830|2096'
 Скрипт восстановления hash-хука (не поднимает Templates и полный vkcreator с нуля — для этого нужен git):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/apply-vkhash.sh | bash
+curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/apply-vkhash.sh | bash
 ```
 
 После merge в `main` URL можно заменить на `.../main/scripts/apply-vkhash.sh`. Затем снова выполните **Часть 2** (сборка и замена бинарника).

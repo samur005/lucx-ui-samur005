@@ -9,7 +9,7 @@ Full guide (Russian): [FORK.md](FORK.md)
 One command (as root), interactive Russian menu:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/lucx.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/lucx.sh)
 ```
 
 Non-interactive: `lucx.sh install|update|uninstall|gh-sync [--no-push] [--no-build]|backup-full|backup-settings`.
@@ -31,16 +31,19 @@ Non-interactive: `lucx.sh install|update|uninstall|gh-sync [--no-push] [--no-bui
 4. **Multi-profile subscription for the qWDTT Android app** — the app (SpaceNeuroX) parses a subscription body as a **single** `qwdtt://config?…` URI, so with several qWDTT inbounds (master + nodes) only the first profile was imported. Requests whose `User-Agent` starts with `qWDTT-Subscription` (case-insensitive; the app sends `qWDTT-Subscription/1.0`) now get the app's JSON format `{"subscriptionName", "version", "updatedAt", "profiles":[{name, peer, hashes, workers, port, password}]}` — one profile per enabled qWDTT inbound of the subId, same values as the `qwdtt://` links (node inbounds advertise the node). Base64 when `subEncrypt` is on (the app decodes it); same headers. No qWDTT inbounds → regular body; every other client (Happ, v2rayN, …) gets an unchanged subscription. The JSON also carries the client's traffic as `trafficUsedMb` (up + down; always sent, `0` when nothing is used yet) and `trafficLimitMb` (limit, only if set) in MiB — the same numbers as `Subscription-Userinfo`; the app reads traffic **only** from these JSON fields (it ignores headers) and shows "Трафик: X из Y" on the subscription card (it has no expiry display for subscriptions). Built on the master, nodes need no update; refresh (or re-add) the subscription in the app. Code: `internal/sub/qwdtt_app_sub.go`, hook in `internal/sub/controller.go`.
 5. **Client delete with qWDTT / CSQTT / olcRTC inbounds** — these shared-password inbounds keep no per-client entries in `settings.clients` (node-adopted ones have no `clients` key at all); membership lives in `client_inbounds`. Upstream delete/detach required a `clients` array and failed with "invalid clients format in inbound settings". The fork treats a missing key as an empty list and removes a client linked to such an inbound via the link (stats, link, node full-delete) without rewriting the settings JSON. Code: `internal/web/service/client_sidecar_settings.go` + hooks in `client_inbound_apply.go`. Update the node with the fork build too so deletes made directly in the node panel work.
 
-Stock `install.sh` / panel **Update** / `x-ui update` install the **upstream** binary **without** these features. Build from this repo to get them. Never use those for “updating the fork”.
+Official AlexeyLCP `install.sh` / panel **Update** / `x-ui update` install the **upstream** binary **without** these features. Use this fork's scripts and [GitHub Releases](https://github.com/samur005/lucx-ui-samur005/releases/latest) instead — they ship prebuilt binaries (no Go/Node on the server):
 
-## Branch
+```bash
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
+x-ui update
+```
 
-Until [PR #1](https://github.com/samur005/lucx-ui-samur005/pull/1) merges: use `feat/native-vk-hash-generator`. After merge: use `main`.
+The install/update scripts and raw URLs live on branch `main`.
 
 ## Maintenance menu `lucx.sh`
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/lucx.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/lucx.sh)
 ```
 
 A plain text menu: numbered items, pick by typing the number and Enter (input from `/dev/tty`, works via `curl | bash`). Submenus are numbered too, `0` = back/exit. Service items: `90` show all items (not only for the detected role), `91` toggle dry-run, `92` language RU/EN. Dangerous actions ask for confirmation and back up first. Non-interactive: `lucx <command> [--yes] [--dry-run] …`, help: `lucx help`. Log: `/var/log/lucx.log`, cloud creds: `/etc/x-ui/lucx-backup.env` (600).
@@ -97,7 +100,7 @@ A plain text menu: numbered items, pick by typing the number and Enter (input fr
 As `root` on Ubuntu/Debian (x86_64 or aarch64):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/install-fork.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/install-fork.sh)
 ```
 
 [`scripts/install-fork.sh`](../scripts/install-fork.sh) automates manual steps 1–6 below:
@@ -119,7 +122,7 @@ Optional environment overrides, e.g. `LUCX_BRANCH=main bash <(curl -fsSL …)`:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `LUCX_FORK_REPO` | `https://github.com/samur005/lucx-ui-samur005.git` | fork git URL |
-| `LUCX_BRANCH` | `feat/native-vk-hash-generator` | branch to build (`main` after PR #1 merges) |
+| `LUCX_BRANCH` | `main` | branch (`main`) |
 | `LUCX_SRC` | `/usr/local/src/lucx-ui-samur005` | source checkout directory |
 | `GO_VER` | `1.27.3` | minimum Go version (raised to `go.mod` if that is higher) |
 | `NODE_VER` | `26.12.0` | Node version to install when no suitable Node (≥ 26) exists |
@@ -127,7 +130,7 @@ Optional environment overrides, e.g. `LUCX_BRANCH=main bash <(curl -fsSL …)`:
 | `LUCX_UFW_OPEN` | `0` | `1` = if `ufw` is active, allow the public `x-ui`/xray ports |
 | `LUCX_ALLOW_REBOOT` | `0` | `1` = do not intercept the stock installer's reboot |
 
-After PR #1 merges into `main`, replace `feat/native-vk-hash-generator` with `main` in the URL and run with `LUCX_BRANCH=main`.
+The default branch is `main`.
 
 The manual steps below are the fallback.
 
@@ -136,7 +139,7 @@ The manual steps below are the fallback.
 Full **from scratch** flow on Ubuntu/Debian as `root`.
 Upstream `install.sh` creates the service, DB and ports; the **fork binary** (vk-hash + Templates) comes only from building [this repo](https://github.com/samur005/lucx-ui-samur005).
 
-Until [PR #1](https://github.com/samur005/lucx-ui-samur005/pull/1) merges, use branch `feat/native-vk-hash-generator`. After merge, use `main` in every command below.
+Use branch `main` in every command below.
 
 **Build requirements:** Go **1.27.3+** (`go.mod`), Node.js **≥ 26** and npm **≥ 11**.
 
@@ -190,7 +193,7 @@ Common defaults are around **29830** (panel) and **2096** (subscription) — tru
 ```bash
 export PATH="/usr/local/go/bin:/usr/local/lib/nodejs/node-v26.12.0-linux-x64/bin:$PATH"
 
-git clone -b feat/native-vk-hash-generator \
+git clone -b main \
   https://github.com/samur005/lucx-ui-samur005.git \
   /usr/local/src/lucx-ui-samur005
 cd /usr/local/src/lucx-ui-samur005
@@ -251,12 +254,12 @@ cd /usr/local/src/lucx-ui-samur005
 git remote add upstream https://github.com/AlexeyLCP/lucx-ui.git 2>/dev/null || true
 git fetch origin
 git fetch upstream --tags
-git checkout feat/native-vk-hash-generator
-git pull --ff-only origin feat/native-vk-hash-generator
+git checkout main
+git pull --ff-only origin main
 git merge upstream/main
 ```
 
-On success: `git push origin feat/native-vk-hash-generator`.
+On success: `git push origin main`.
 
 On conflicts: keep `EnsureVkHashes`, `internal/lucx/tunnel/vkhash.go`, `internal/lucx/vkcreator/`, inbound Templates files, `internal/lucx/wbcreator/` + `wb_creator.go` + `olcrtc_wbroom.go` (and the `ensureOlcrtcWbRoom` calls in `inbound_lucx.go`), `OlcrtcWbPanel.tsx`, and `docs/FORK.md` — then add / commit / push.
 
@@ -267,7 +270,7 @@ GitHub **Sync fork → Update** is OK; **Discard** is forbidden.
 **One command:** the quick install command does all of Part 2 — `git fetch` + `reset --hard` to the latest `origin/<branch>`, frontend + Go build, backup and binary swap, `systemctl is-active x-ui` check:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/install-fork.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/install-fork.sh)
 ```
 
 It stashes local changes in `/usr/local/src/lucx-ui-samur005` (restore with `git stash pop`), so push your Part 1 result to the fork first. Manual equivalent:
@@ -277,8 +280,8 @@ Adjust Node `PATH` if yours differs.
 ```bash
 export PATH="/usr/local/lib/nodejs/node-v22.20.0-linux-x64/bin:$PATH"
 cd /usr/local/src/lucx-ui-samur005
-git checkout feat/native-vk-hash-generator
-git pull --ff-only origin feat/native-vk-hash-generator
+git checkout main
+git pull --ff-only origin main
 cd frontend && npm install --no-audit --no-fund && npm run build && cd ..
 go build -o /usr/local/x-ui/x-ui.new .
 systemctl stop x-ui

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # LucX-UI fork (samur005) — one-command install / update.
 #
-#   bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/install-fork.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/install-fork.sh)
 #
 # Fresh VPS: installs build deps, Go, Node, builds the fork (frontend + Go),
 # runs the stock AlexeyLCP install.sh (service, DB, ports), then swaps in the
@@ -25,7 +25,7 @@
 set -euo pipefail
 
 LUCX_FORK_REPO="${LUCX_FORK_REPO:-https://github.com/samur005/lucx-ui-samur005.git}"
-LUCX_BRANCH="${LUCX_BRANCH:-feat/native-vk-hash-generator}"
+LUCX_BRANCH="${LUCX_BRANCH:-main}"
 LUCX_SRC="${LUCX_SRC:-/usr/local/src/lucx-ui-samur005}"
 GO_VER="${GO_VER:-1.27.3}"
 NODE_VER="${NODE_VER:-26.12.0}"
@@ -39,8 +39,8 @@ NODE_MIN="26.0.0"
 XUI_DIR="/usr/local/x-ui"
 XUI_BIN="${XUI_DIR}/x-ui"
 NODE_BASE="/usr/local/lib/nodejs"
-STOCK_INSTALL_URL="https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install.sh"
-ONE_LINER="bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/install-fork.sh)"
+STOCK_INSTALL_URL="https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh"
+ONE_LINER="bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/install-fork.sh)"
 BUILD_DIR="${LUCX_SRC}/.install-fork"
 BUILD_OUT="${BUILD_DIR}/x-ui"
 

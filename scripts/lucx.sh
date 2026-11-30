@@ -2,7 +2,7 @@
 # lucx.sh — меню обслуживания панели LucX (форк samur005/lucx-ui-samur005).
 #
 # Запуск одной командой (работает через curl, соседние файлы не нужны):
-#   bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/feat/native-vk-hash-generator/scripts/lucx.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/lucx.sh)
 # Неинтерактивно:
 #   bash <(curl -fsSL …/scripts/lucx.sh) <команда> [опции]     (список: help)
 # После пункта «Самообновление / установить команду lucx» — просто: lucx
@@ -15,7 +15,7 @@ set -o pipefail
 
 LUCX_VERSION_SCRIPT="1.0.0"
 LUCX_GH_REPO="${LUCX_GH_REPO:-samur005/lucx-ui-samur005}"
-LUCX_BRANCH="${LUCX_BRANCH:-feat/native-vk-hash-generator}"
+LUCX_BRANCH="${LUCX_BRANCH:-main}"
 LUCX_RAW="${LUCX_RAW:-https://raw.githubusercontent.com/${LUCX_GH_REPO}/${LUCX_BRANCH}}"
 LUCX_UPSTREAM="${LUCX_UPSTREAM:-https://github.com/AlexeyLCP/lucx-ui.git}"
 LUCX_UPSTREAM_BRANCH="${LUCX_UPSTREAM_BRANCH:-main}"

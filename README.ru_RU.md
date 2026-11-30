@@ -4,40 +4,45 @@
 Репозиторий: [samur005/lucx-ui-samur005](https://github.com/samur005/lucx-ui-samur005)  
 Апстрим: [AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui)
 
-Это форк панели LucX с двумя практическими доработками поверх апстрима. Общая документация панели (быстрый старт, Docker, лицензия) — в корневом [README.md](README.md). Ниже — только то, что добавляет **этот** форк.
+Это форк панели LucX поверх апстрима `v3.12.0-lucx.386` с нашими доработками. Общая документация панели — в корневом [README.md](README.md). Ниже — как ставить **этот** форк и чем он отличается.
 
-## Что добавлено
+## Установка и обновление (готовые бинарники)
 
-1. **Native генератор vk_hash для qWDTT** — cookies VK в панели → живой звонок → заполнение `VkHashes` (Туннели → qWDTT → **«Генератор vk_hash»**). Запасные пути: `LUCX_VK_HASH` и опциональный внешний WDTT (`LUCX_WDTT_*`). Код: `internal/lucx/vkcreator/`, API `/panel/api/tunnel/vk/*`.
-2. **Шаблоны inbound** — кнопка **«Шаблоны»** в модалке создания/редактирования inbound с пресетами VLESS (XHTTP/gRPC/WS/HTTPUpgrade/KCP + Reality/TLS).
-
-## Установка с фичами форка
-
-Стоковый `install.sh` / `x-ui update` / Update в панели качают **бинарник апстрима без этих фич**. Нужна сборка из этого репозитория.
-
-Пока открыт [PR #1](https://github.com/samur005/lucx-ui-samur005/pull/1), клонируйте ветку `feat/native-vk-hash-generator` (после merge — `main`):
+На сервере **не нужны** Go, Node и компиляция. `install.sh` / `x-ui update` / кнопка Update в панели качают готовый `x-ui-linux-<arch>.tar.gz` из [GitHub Releases](https://github.com/samur005/lucx-ui-samur005/releases/latest) этого репозитория.
 
 ```bash
-git clone -b feat/native-vk-hash-generator https://github.com/samur005/lucx-ui-samur005.git /usr/local/src/lucx-ui-samur005
-cd /usr/local/src/lucx-ui-samur005
-cd frontend && npm ci && npm run build && cd ..
-go build -o /usr/local/x-ui/x-ui.new .
-systemctl stop x-ui && mv /usr/local/x-ui/x-ui.new /usr/local/x-ui/x-ui && systemctl start x-ui
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 
-Go — версия из `go.mod`; Node — из `frontend/package.json` / `.nvmrc`. Если панели ещё нет — сначала стоковый `install.sh`, затем замена бинарника.
+Обновление уже установленной панели:
 
-**Полная инструкция (установка, env, обновление без затирания):** → **[docs/FORK.md](docs/FORK.md)**  
+```bash
+x-ui update
+```
+
+или та же команда `install.sh`. Конкретный тег, например:
+
+```bash
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh) v3.12.0-lucx.386
+```
+
+Скрипты `install.sh`, `update.sh` и `x-ui.sh` в ветке `main` указывают на `samur005/lucx-ui-samur005`. Не используйте стоковый инсталлятор `AlexeyLCP/lucx-ui` — он поставит апстрим **без** фич форка.
+
+Меню обслуживания (бэкапы, статус, клиенты):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/scripts/lucx.sh)
+```
+
+## Что добавлено в форке
+
+1. **QWDTT master→node** — клиенты share-only сайдкаров уезжают на ноду вместе с инбаундом; на ноде пишется `passwords.json` и делается SIGHUP сайдкара.
+2. **Native генератор vk_hash для qWDTT** — cookies VK в панели → живой звонок → заполнение `VkHashes` (Туннели → qWDTT → **«Генератор vk_hash»**). Запасные пути: `LUCX_VK_HASH` и опциональный внешний WDTT (`LUCX_WDTT_*`). Код: `internal/lucx/vkcreator/`, API `/panel/api/tunnel/vk/*`.
+3. **Шаблоны inbound** — кнопка **«Шаблоны»** в модалке создания/редактирования inbound с пресетами VLESS (XHTTP/gRPC/WS/HTTPUpgrade/KCP + Reality/TLS).
+4. **Android APK**, меню `scripts/lucx.sh`, `scripts/install-fork.sh` (сборка из исходников — запасной путь).
+
+**Подробная инструкция:** → **[docs/FORK.md](docs/FORK.md)**  
 English summary: [docs/FORK.en.md](docs/FORK.en.md)
-
-## Обновления (когда вышел релиз AlexeyLCP)
-
-Канонический плейбук из двух частей — в **[docs/FORK.md](docs/FORK.md)** (раздел «Когда у AlexeyLCP вышел новый релиз»):
-
-1. **Часть 1** — `git merge upstream/main` на ветке форка, сохранить vk-hash + шаблоны; push. Sync fork → Update OK; Discard запрещён.
-2. **Часть 2** — на VPS: `npm` build + `go build`, бэкап старого бинарника, замена `/usr/local/x-ui/x-ui`, проверка портов и UI (Туннели → qWDTT → генератор vk_hash; Inbounds → Шаблоны).
-
-Не используйте Update в панели / `x-ui update` / стоковый `install.sh` для обновления форка.
 
 ## Документация по vk-hash
 
@@ -45,5 +50,5 @@ English summary: [docs/FORK.en.md](docs/FORK.en.md)
 - [docs/vkhash-autogen.md](docs/vkhash-autogen.md) — кратко  
 - [CREDITS.md](CREDITS.md) — provenance WDTT  
 
-[English upstream README](docs/readme/README.en_US.md) · [Русский README апстрима](README.md)
+[English README](docs/readme/README.en_US.md) · [Русский README](README.md)
 <!-- END LUCX-HOOK -->

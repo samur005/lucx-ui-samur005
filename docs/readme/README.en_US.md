@@ -4,9 +4,9 @@
 > **Advanced Xray control panel** — AmneziaWG (kernel + native, up to 3.1), import existing AWG, supervised tunnels & sidecar outbounds (NaiveProxy · olcRTC · qWDTT · CSQTT · mieru · TrustTunnel · Telegram WEB proxy), Clash / Amnezia `vpn://` / Happ subscriptions, RoscomVPN geo & Happ routing.
 
 <p align="center">
-  <a href="https://github.com/AlexeyLCP/lucx-ui/releases"><img src="https://img.shields.io/github/v/release/AlexeyLCP/lucx-ui" alt="Release"></a>
-  <a href="https://github.com/AlexeyLCP/lucx-ui/actions"><img src="https://img.shields.io/github/actions/workflow/status/AlexeyLCP/lucx-ui/release.yml.svg" alt="Build"></a>
-  <a href="https://github.com/AlexeyLCP/lucx-ui/releases/latest"><img src="https://img.shields.io/github/downloads/AlexeyLCP/lucx-ui/total.svg" alt="Downloads"></a>
+  <a href="https://github.com/samur005/lucx-ui-samur005/releases"><img src="https://img.shields.io/github/v/release/samur005/lucx-ui-samur005" alt="Release"></a>
+  <a href="https://github.com/samur005/lucx-ui-samur005/actions"><img src="https://img.shields.io/github/actions/workflow/status/samur005/lucx-ui-samur005/release.yml.svg" alt="Build"></a>
+  <a href="https://github.com/samur005/lucx-ui-samur005/releases/latest"><img src="https://img.shields.io/github/downloads/samur005/lucx-ui-samur005/total.svg" alt="Downloads"></a>
   <a href="../LICENSING.md"><img src="https://img.shields.io/badge/license-GPL--3.0%20%2B%20PolyForm--NC-blue" alt="License"></a>
   <a href="https://yoomoney.ru/to/41001989176429"><img src="https://img.shields.io/badge/donate-☕-yellow" alt="Donate"></a>
   <a href="https://boosty.to/alexeylcp"><img src="https://img.shields.io/badge/boosty-subscribe-orange" alt="Boosty"></a>
@@ -32,7 +32,7 @@
 One-line installation on **Linux (Ubuntu / Debian / CentOS / AlmaLinux / Arch, etc.)**:
 
 ```bash
-bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install.sh)
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 
 Optional install from Yandex (SourceCraft) when GitHub is unreachable. No tokens or git — panel, geo and scripts come in one package:
@@ -48,7 +48,7 @@ Later `x-ui update` uses the same source (`/etc/x-ui/install-source`).
 
 ### Non-Interactive Install (Cloud-Init)
 ```bash
-XUI_NONINTERACTIVE=1 bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install.sh)
+XUI_NONINTERACTIVE=1 bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 Credentials are saved to `/etc/x-ui/install-result.env`.
 
@@ -212,7 +212,7 @@ LucX-UI shares the same Xray-core / SQLite (or PostgreSQL) database schema base 
 
 ```bash
 cp /etc/x-ui/x-ui.db /etc/x-ui/x-ui.db.bak
-bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install.sh)
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 
 The AWG kernel module is built automatically by the installer (`bin/install-awg-module.sh`, DKMS). After install, run `x-ui` in the console to confirm AWG kernel module version and start adding AWG inbounds from the panel.
@@ -278,7 +278,7 @@ LucX-UI stands on the shoulders of many open-source projects and people. Thank y
 <details>
 <summary><b>Testers & contributors</b></summary>
 
-- **VladufQa**, **Kirill Rudenko** ([PR #13](https://github.com/AlexeyLCP/lucx-ui/pull/13) — AWG `routeThroughXray`), **302ba (Alex)** ([PR #24](https://github.com/AlexeyLCP/lucx-ui/pull/24)), **Aleksandr SacredX**, **alireza0**, the **[3x-ui](https://github.com/MHSanaei/3x-ui)** team ([MHSanaei](https://github.com/MHSanaei) and contributors).
+- **VladufQa**, **Kirill Rudenko** ([PR #13](https://github.com/samur005/lucx-ui-samur005/pull/13) — AWG `routeThroughXray`), **302ba (Alex)** ([PR #24](https://github.com/samur005/lucx-ui-samur005/pull/24)), **Aleksandr SacredX**, **alireza0**, the **[3x-ui](https://github.com/MHSanaei/3x-ui)** team ([MHSanaei](https://github.com/MHSanaei) and contributors).
 
 </details>
 
@@ -337,7 +337,7 @@ LucX-UI is free for personal use. **Liked it? Star the repo ⭐** — it helps o
 
 | Method | Details |
 |---|---|
-| ⭐ **GitHub Star** | [Star AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui) |
+| ⭐ **GitHub Star** | [Star samur005/lucx-ui-samur005](https://github.com/samur005/lucx-ui-samur005) |
 | 🟠 **Boosty** (subscription) | [boosty.to/alexeylcp](https://boosty.to/alexeylcp) |
 | 🟠 **Boosty** (one-time) | [boosty.to/alexeylcp/donate](https://boosty.to/alexeylcp/donate) |
 | 🇷🇺 **YooMoney** (RUB, Russia) | [yoomoney.ru/to/41001989176429](https://yoomoney.ru/to/41001989176429) |
