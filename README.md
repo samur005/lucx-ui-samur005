@@ -39,7 +39,7 @@
 bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 
-Обновление уже установленной панели: `x-ui update` или кнопка Update в панели — оба берут тот же `/releases/latest`. Фиксированная версия: `bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh) v3.12.0-lucx.386`.
+Обновление уже установленной панели: `x-ui update` или кнопка Update в панели — оба берут тот же `/releases/latest`. Фиксированная версия: `bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh) v3.12.0-lucx.434`.
 
 Официальный апстрим без фич форка — [AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui). Если GitHub недоступен, у апстрима есть зеркало SourceCraft (`install.sh --yandex`); у этого форка готовые сборки публикуются только в GitHub Releases.
 

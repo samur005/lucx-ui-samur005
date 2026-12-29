@@ -1084,6 +1084,33 @@ describe('parseOutboundLink dispatcher', () => {
     ).toBe('wireguard');
   });
 
+  it("accepts the panel's own opaque sidecar/tunnel schemes (02.12 report: the form rejected a valid dnst:// external link)", async () => {
+    for (const link of [
+      'dnst://eyJiYWNrZW5kIjp7InR5cGUiOiJ0Y3AifX0=',
+      'mierus://baozi:manlianpenfen@1.2.3.4?mtu=1400',
+      'tt://trusttunnel-payload',
+      'olcrtc://meet-url-payload',
+      'anytls://pass@host:443?sni=example.com',
+      'awg://key@host:51820#awg',
+      'amneziawg://Y29uZg#awg',
+      'tuic://uuid:pass@host:443#tuic',
+      'masterdns://v1/dG9tbA',
+      'phobos://Y29uZg#p',
+      'aivpn://opaque-key',
+      'mrtt://AAABAAEAAQ',
+      'freeturn://AAABAAEAAQ',
+      'wireturn://eyJwcm9maWxlcyI6W119',
+      'yptun://opaque',
+      'rawline://opaque',
+      'throne://add/eyJ0eXBlIjoidmxlc3MifQ',
+    ]) {
+      expect((await parseOutboundLink(link))?.protocol).toBeTruthy();
+    }
+    for (const empty of ['mierus://', 'dnst://   ', 'throne://add/', 'throne://route/abc']) {
+      expect(await parseOutboundLink(empty)).toBeNull();
+    }
+  });
+
   it('returns null for an unknown scheme', async () => {
     expect(await parseOutboundLink('socks5://user:pass@host:1080')).toBeNull();
   });

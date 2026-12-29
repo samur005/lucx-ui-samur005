@@ -27,9 +27,12 @@ SYSCTL_CONF="/etc/sysctl.d/99-lucx-host-tune.conf"
 
 # QUIC engines (Hysteria2, TUIC, quic-go) print a loud warning and throttle
 # below ~7 MiB buffers; the kernel defaults (212k) are far under that.
+# rmem/wmem_max match bin/install-awg-module.sh's 99-awg-performance.conf
+# (64 MB): sysctl.d files apply in lexical order, so two files writing the
+# same key with different values silently fight — keep them identical.
 sysctls=(
-    "net.core.rmem_max = 33554432"
-    "net.core.wmem_max = 33554432"
+    "net.core.rmem_max = 67108864"
+    "net.core.wmem_max = 67108864"
     "net.ipv4.udp_rmem_min = 16384"
     "net.ipv4.udp_wmem_min = 16384"
     "net.ipv4.tcp_fastopen = 3"
@@ -65,16 +68,21 @@ fi
 
 # The panel keeps many concurrent subscription/Xray sockets: raise the file
 # descriptor limit for the unit via a drop-in instead of editing the unit.
+# 1048576, not 65535: the mtproxy sidecar raises its soft limit to 65552 and
+# runs as the non-root lucx-mtproxy user, so the hard limit must be above
+# 65552 (issue #216; 65535 clamped it and mtproxy died at start).
 DROPIN="/etc/systemd/system/x-ui.service.d/10-lucx-limits.conf"
 if [[ ! -d /etc/systemd/system ]]; then
     skip "systemd not present — nofile limit not set"
-elif [[ -f "$DROPIN" ]] && grep -q "LimitNOFILE=65535" "$DROPIN" 2>/dev/null; then
+elif [[ -f "$DROPIN" ]] && grep -q "LimitNOFILE=1048576" "$DROPIN" 2>/dev/null; then
     skip "$DROPIN already present"
 else
+    local_action="wrote"
+    [[ -f "$DROPIN" ]] && local_action="upgraded"
     if mkdir -p /etc/systemd/system/x-ui.service.d &&
-        printf '[Service]\nLimitNOFILE=65535\n' > "$DROPIN" &&
+        printf '[Service]\nLimitNOFILE=1048576\n' > "$DROPIN" &&
         systemctl daemon-reload >/dev/null 2>&1; then
-        ok "wrote $DROPIN (LimitNOFILE=65535)"
+        ok "$local_action $DROPIN (LimitNOFILE=1048576)"
     else
         warn "could not write the systemd drop-in (alpine/rc-service?)"
     fi

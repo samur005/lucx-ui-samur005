@@ -18,6 +18,7 @@ import {
   AnytlsStatusSchema,
   TproxyStatusSchema,
   CsqttStatusSchema,
+  MrttStatusSchema,
   MasterdnsStatusSchema,
   AivpnStatusSchema,
   OpenfluxStatusSchema,
@@ -32,6 +33,7 @@ import {
   type AnytlsStatus,
   type TproxyStatus,
   type CsqttStatus,
+  type MrttStatus,
   type MasterdnsStatus,
   type AivpnStatus,
   type OpenfluxStatus,
@@ -50,6 +52,7 @@ export type {
   AnytlsStatus,
   TproxyStatus,
   CsqttStatus,
+  MrttStatus,
   MasterdnsStatus,
   AivpnStatus,
   OpenfluxStatus,
@@ -67,6 +70,7 @@ const QWDTT = '/panel/api/tunnel/qwdtt';
 const VK = '/panel/api/tunnel/vk';
 const WB = '/panel/api/tunnel/wb';
 const CSQTT = '/panel/api/tunnel/csqtt';
+const MRTT = '/panel/api/tunnel/mrtt';
 const MASTERDNS = '/panel/api/tunnel/masterdns';
 const AIVPN = '/panel/api/tunnel/aivpn';
 const OPENFLUX = '/panel/api/tunnel/openflux';
@@ -118,6 +122,17 @@ export const tunnelsApi = {
   },
   deleteBinary: (): Promise<Msg<null>> =>
     HttpUtil.post<null>(`${NAIVE}/deleteBinary`, {}, JSON_HEADERS),
+  // Rotates one NaiveProxy client's credentials (#272): mints a fresh
+  // per-client salt server-side; only this client's link changes.
+  rotateNaiveClient: (
+    inboundId: number,
+    email: string,
+  ): Promise<Msg<{ user: string; pass: string }>> =>
+    HttpUtil.post<{ user: string; pass: string }>(
+      `${NAIVE}/rotateClient`,
+      { inboundId, email },
+      JSON_HEADERS,
+    ),
 
   olcrtcStatus: async (): Promise<Msg<OlcrtcStatus>> => {
     const raw = await HttpUtil.get<OlcrtcStatus>(`${OLCRTC}/status`, undefined, { silent: true });
@@ -185,6 +200,22 @@ export const tunnelsApi = {
   },
   csqttDeleteBinary: (): Promise<Msg<null>> =>
     HttpUtil.post<null>(`${CSQTT}/deleteBinary`, {}, JSON_HEADERS),
+
+  mrttStatus: async (): Promise<Msg<MrttStatus>> => {
+    const raw = await HttpUtil.get<MrttStatus>(`${MRTT}/status`, undefined, { silent: true });
+    return parseMsg(raw, MrttStatusSchema, 'tunnel/mrttStatus');
+  },
+  mrttLogs: (lines = 200): Promise<Msg<string[]>> =>
+    HttpUtil.get<string[]>(`${MRTT}/logs?lines=${lines}`),
+  mrttDownload: (url: string, sha256?: string): Promise<Msg<null>> =>
+    HttpUtil.post<null>(`${MRTT}/download`, { url, sha256 }, JSON_HEADERS),
+  mrttUpload: (file: File): Promise<Msg<null>> => {
+    const fd = new FormData();
+    fd.set('file', file);
+    return HttpUtil.post<null>(`${MRTT}/upload`, fd);
+  },
+  mrttDeleteBinary: (): Promise<Msg<null>> =>
+    HttpUtil.post<null>(`${MRTT}/deleteBinary`, {}, JSON_HEADERS),
 
   masterdnsStatus: async (): Promise<Msg<MasterdnsStatus>> => {
     const raw = await HttpUtil.get<MasterdnsStatus>(`${MASTERDNS}/status`, undefined, {

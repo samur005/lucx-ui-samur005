@@ -915,7 +915,7 @@ func (s *SubService) loadInboundsBySubId(subId string) ([]*model.Inbound, error)
 		JOIN client_inbounds ON client_inbounds.inbound_id = inbounds.id
 		JOIN clients ON clients.id = client_inbounds.client_id
 		WHERE
-			inbounds.protocol in ('vmess','vless','trojan','shadowsocks','hysteria','wireguard','amneziawg','mtproto','telemt','tuic','masque','awg','naive','olcrtc','qwdtt','csqtt','masterdns','openflux','mieru','trusttunnel','anytls','tproxy','wgosocks')
+			inbounds.protocol in ('vmess','vless','trojan','shadowsocks','hysteria','wireguard','amneziawg','mtproto','telemt','tuic','masque','awg','naive','olcrtc','qwdtt','csqtt','mrtt','masterdns','openflux','mieru','trusttunnel','anytls','tproxy','wgosocks')
 			AND clients.sub_id = ? AND inbounds.enable = ?
 	)`, subId, true).Order("sub_sort_index ASC").Order("id ASC")
 	if cached {
@@ -1113,6 +1113,8 @@ func (s *SubService) GetLink(inbound *model.Inbound, email string) string {
 			}
 		}
 		return s.genCsqttLink(inbound)
+	case "mrtt": // LUCX-HOOK: per-client MRTT URI (derived password)
+		return s.genMrttLink(inbound, email)
 	case "masterdns": // LUCX-HOOK: MasterDNSVPN client config wrapper
 		cfg, ok := tunnel.MasterdnsConfigFromInbound(inbound)
 		if !ok || !inbound.Enable || cfg.Validate(inbound.Port) != nil {
@@ -1397,7 +1399,7 @@ func amneziaWGConfigText(server *amneziawg.ServerSettings, client *model.Client,
 	if client.PreSharedKey != "" {
 		lines = append(lines, "PresharedKey = "+client.PreSharedKey)
 	}
-	lines = append(lines, "AllowedIPs = 0.0.0.0/0, ::/0", fmt.Sprintf("Endpoint = %s:%d", host, port))
+	lines = append(lines, "AllowedIPs = 0.0.0.0/0, ::/0", "Endpoint = "+net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port)))
 	if client.KeepAlive != nil {
 		keepAlive := client.KeepAliveText()
 		if (strings.Contains(keepAlive, "-") && client.KeepAlive.Validate(true) == nil) || client.KeepAlive.Seconds() > 0 {
@@ -2781,6 +2783,10 @@ func appendQueryAndFragment(link string, params map[string]string, fragment, sec
 			q.Set("fp", fp)
 		}
 		encoded := q.Encode()
+		// url.Values renders a space as "+"; AWG i1-i5 tags carry literal
+		// spaces and raw-grammar clients (Throne) need %20 (same convention
+		// as encodeURIComponent below). A literal "+" is already %2B here.
+		encoded = strings.ReplaceAll(encoded, "+", "%20")
 		if encoded != "" {
 			if strings.Contains(link, "?") {
 				sb.WriteByte('&')
@@ -3930,7 +3936,7 @@ func (s *SubService) genAwgLink(inbound *model.Inbound, email string) string {
 	render := func(dest string, port int, remark string) string {
 		link := fmt.Sprintf("amneziawg://%s@%s", encodeUserinfo(client.PrivateKey), joinHostPort(dest, port))
 		out := buildLinkWithParams(link, params, remark)
-		if conf, err := service.BuildAwgClientConf(inbound, client, dest); err == nil {
+		if conf, err := service.BuildAwgClientConf(inbound, client, dest, port); err == nil {
 			conf = stampAwgShare(conf, dest, port, remark)
 			if s.incyAwgExport {
 				// LUCX-HOOK: INCY sub format — the whole stamped .conf as
@@ -4051,6 +4057,28 @@ func (s *SubService) genCsqttLink(inbound *model.Inbound) string {
 	return cfg.ClientURI()
 }
 
+// genMrttLink hands out the client's own derived-password mrtt:// link. A
+// switched-off or detached client gets no link at all (lucx.400 rule — never
+// fall back to a credential the server does not revoke).
+func (s *SubService) genMrttLink(inbound *model.Inbound, email string) string {
+	cfg, ok := tunnel.MrttConfigFromInbound(inbound)
+	if !ok || !inbound.Enable || cfg.Validate() != nil || email == "" {
+		return ""
+	}
+	client, ok := s.clientForLink(inbound, email)
+	if !ok || !client.Enable {
+		return ""
+	}
+	if strings.TrimSpace(cfg.SubHost) == "" {
+		cfg = cfg.WithPeerHost(s.resolveInboundAddress(inbound))
+	}
+	secret, err := s.settingService.GetSecret()
+	if err != nil || len(secret) == 0 {
+		return ""
+	}
+	return cfg.MrttClientURI(inbound.Id, secret, email)
+}
+
 // genAnytlsLink returns the anytls://password@host:port/?sni= URI for an
 // AnyTls inbound. With the LucX overlay every attached client gets its own
 // derived password (so the server can tell users apart) — on a local inbound
@@ -4065,6 +4093,16 @@ func (s *SubService) genAnytlsLink(inbound *model.Inbound, email string) string 
 	if strings.TrimSpace(cfg.Password) == "" {
 		return ""
 	}
+	// LUCX-HOOK: a named client the inbound no longer lists (switched off by
+	// the expiry job or by hand) gets no link. His per-user password is gone
+	// and the shared fallback below is never revoked on the server, so it
+	// re-armed an expired subscriber on every subscription refresh.
+	if strings.TrimSpace(email) != "" {
+		if c, ok := s.clientForLink(inbound, email); !ok || !c.Enable {
+			return ""
+		}
+	}
+	// END LUCX-HOOK
 	if pass := s.anytlsClientPassword(inbound, email); pass != "" {
 		cfg.Password = pass
 	}

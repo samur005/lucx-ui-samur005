@@ -4,7 +4,7 @@
 Репозиторий: [samur005/lucx-ui-samur005](https://github.com/samur005/lucx-ui-samur005)  
 Апстрим: [AlexeyLCP/lucx-ui](https://github.com/AlexeyLCP/lucx-ui)
 
-Это форк панели LucX поверх апстрима `v3.12.0-lucx.386` с нашими доработками. Общая документация панели — в корневом [README.md](README.md). Ниже — как ставить **этот** форк и чем он отличается.
+Это форк панели LucX поверх апстрима `v3.12.0-lucx.434` с нашими доработками. Общая документация панели — в корневом [README.md](README.md). Ниже — как ставить **этот** форк и чем он отличается.
 
 ## Установка и обновление (готовые бинарники)
 
@@ -23,7 +23,7 @@ x-ui update
 или та же команда `install.sh`. Конкретный тег, например:
 
 ```bash
-bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh) v3.12.0-lucx.386
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh) v3.12.0-lucx.434
 ```
 
 Скрипты `install.sh`, `update.sh` и `x-ui.sh` в ветке `main` указывают на `samur005/lucx-ui-samur005`. Не используйте стоковый инсталлятор `AlexeyLCP/lucx-ui` — он поставит апстрим **без** фич форка.

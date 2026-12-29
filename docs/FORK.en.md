@@ -177,12 +177,12 @@ node -v
 npm -v
 ```
 
-### Step 4 — base panel service (stock AlexeyLCP)
+### Step 4 — base panel service
 
-Creates `/usr/local/x-ui/`, the systemd unit, DB under `/etc/x-ui/`, and ports. **This is not the fork yet.**
+Creates `/usr/local/x-ui/`, the systemd unit, DB under `/etc/x-ui/`, and ports.
 
 ```bash
-bash <(curl -fL https://raw.githubusercontent.com/AlexeyLCP/lucx-ui/main/install.sh)
+bash <(curl -fL https://raw.githubusercontent.com/samur005/lucx-ui-samur005/main/install.sh)
 ```
 
 Save the panel URL (port + `webBasePath`), username and password from the script output.

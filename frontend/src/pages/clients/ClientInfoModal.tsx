@@ -7,6 +7,7 @@ import {
   Button,
   Divider,
   Modal,
+  Popconfirm,
   Popover,
   Select,
   Space,
@@ -21,7 +22,10 @@ import {
   EyeOutlined,
   QrcodeOutlined,
   ReloadOutlined,
+  SwapOutlined,
 } from '@ant-design/icons';
+
+import { tunnelsApi } from '@/api/tunnels';
 
 import { ClipboardManager, FileManager, HttpUtil, IntlUtil, SizeFormatter } from '@/utils';
 import { formatInboundLabel, formatTunnelConfigMeta } from '@/lib/inbounds/label';
@@ -164,6 +168,29 @@ export default function ClientInfoModal({
   const [downloadingFormat, setDownloadingFormat] = useState<
     keyof typeof SUBSCRIPTION_DOWNLOAD_NAMES | null
   >(null);
+  // NaiveProxy per-client credential rotation (#272): naive inbounds only.
+  const naiveInbounds = useMemo(
+    () =>
+      (client?.inboundIds ?? [])
+        .map((id) => inboundsById[id])
+        .filter((ib) => ib?.protocol === 'naive'),
+    [client, inboundsById],
+  );
+  const [rotatingNaiveInbound, setRotatingNaiveInbound] = useState<number | null>(null);
+  const rotateNaive = async (inboundId: number) => {
+    if (!client) return;
+    setRotatingNaiveInbound(inboundId);
+    try {
+      const res = await tunnelsApi.rotateNaiveClient(inboundId, client.email);
+      if (res.success) {
+        messageApi.success(t('pages.clients.rotateNaiveDone'));
+      } else {
+        messageApi.error(res.msg || t('pages.clients.rotateNaiveFailed'));
+      }
+    } finally {
+      setRotatingNaiveInbound(null);
+    }
+  };
 
   // Clearing on close happens during render; the effect owns only the fetch.
   const openSubId = open ? (client?.subId ?? '') : null;
@@ -275,17 +302,18 @@ export default function ClientInfoModal({
     if (!client || !isAwgClient(client)) return [];
     const host = window.location.hostname;
     const pub = subSettings?.publicHost ?? '';
-    return kernelAwgInbounds.map((ib) => {
+    return kernelAwgInbounds.flatMap((ib) => {
       const ceiling = awgVersionCeiling(ib.awgVersion);
       const version = awgExportById[ib.id] ?? ceiling;
-      return {
+      return tunnelConfigEndpoints(ib, hosts, host, pub).map((ep) => ({
         ib,
         ceiling,
         version,
-        text: buildAwgClientConfig(client, ib, host, pub, version),
-      };
+        endpoint: tunnelEndpointLabel(ep),
+        text: buildAwgClientConfig(client, ib, host, pub, version, ep),
+      }));
     });
-  }, [client, kernelAwgInbounds, subSettings?.publicHost, awgExportById]);
+  }, [client, kernelAwgInbounds, subSettings?.publicHost, awgExportById, hosts]);
   const subAwgVpnLink = useMemo(
     () => buildSubLinks(subSettings, client?.subId).amneziaVpn,
     [subSettings, client?.subId],
@@ -911,8 +939,9 @@ export default function ClientInfoModal({
                 <Divider>{t('pages.clients.awgConfig')}</Divider>
                 {kernelAwgConfigs.map((cfg) => {
                   const labelName = formatInboundLabel(cfg.ib.tag, cfg.ib.remark);
+                  const multi = kernelAwgConfigs.length > 1 ? cfg.endpoint || 'default' : '';
                   return (
-                    <div key={cfg.ib.id}>
+                    <div key={`${cfg.ib.id}-${cfg.endpoint || 'default'}`}>
                       <Space
                         style={{
                           width: '100%',
@@ -922,7 +951,10 @@ export default function ClientInfoModal({
                         }}
                         align="center"
                       >
-                        {labelName ? <Tag color="purple">{labelName}</Tag> : <span />}
+                        <Space align="center">
+                          {labelName ? <Tag color="purple">{labelName}</Tag> : <span />}
+                          {multi && <span style={{ opacity: 0.85, fontSize: 12 }}>{multi}</span>}
+                        </Space>
                         <Space align="center">
                           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                             {t('pages.clients.awgExportVersion')}
@@ -975,8 +1007,8 @@ export default function ClientInfoModal({
                       <ConfigBlock
                         label={t('pages.clients.config')}
                         text={cfg.text}
-                        fileName={`${client.email}-awg${cfg.ib.id}.conf`}
-                        qrRemark={client.email || 'peer'}
+                        fileName={`${[client.email, `awg${cfg.ib.id}`, multi.replace(/[^\w.-]+/g, '_')].filter(Boolean).join('-')}.conf`}
+                        qrRemark={[client.email || 'peer', multi].filter(Boolean).join(' - ')}
                         showQr={false}
                       />
                     </div>
@@ -1009,6 +1041,32 @@ export default function ClientInfoModal({
                 })}
               </>
             )}
+
+            {/* LUCX-HOOK: NaiveProxy per-client credential rotation (#272) */}
+            {naiveInbounds.length > 0 && client && (
+              <>
+                <Divider>{t('pages.clients.rotateNaive')}</Divider>
+                {naiveInbounds.map((ib) => (
+                  <div key={`naive-rotate-${ib.id}`} style={{ marginBottom: 8 }}>
+                    <Popconfirm
+                      title={t('pages.clients.rotateNaiveConfirm')}
+                      onConfirm={() => void rotateNaive(ib.id)}
+                    >
+                      <Button icon={<SwapOutlined />} loading={rotatingNaiveInbound === ib.id}>
+                        {t('pages.clients.rotateNaive')}
+                        {naiveInbounds.length > 1
+                          ? ` — ${formatInboundLabel(ib.tag, ib.remark)}`
+                          : ''}
+                      </Button>
+                    </Popconfirm>
+                  </div>
+                ))}
+                <Typography.Text type="secondary">
+                  {t('pages.clients.rotateNaiveHint')}
+                </Typography.Text>
+              </>
+            )}
+            {/* END LUCX-HOOK */}
           </>
         )}
       </Modal>
